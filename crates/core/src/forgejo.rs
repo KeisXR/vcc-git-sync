@@ -34,7 +34,7 @@ use zeroize::Zeroize;
 use crate::credentials::CredentialStore;
 use crate::error::{Error, Result};
 use crate::redact::{redact_with_secrets, remote_has_userinfo};
-use crate::transport::{token_transport, Transport};
+use crate::transport::{site_key, token_transport, Transport};
 
 /// Path of the project marker inside a repository (DESIGN §3.3).
 pub const PROJECT_FILE: &str = ".vcc-git-sync/project.json";
@@ -237,10 +237,12 @@ impl ForgejoClient {
         match result {
             Ok(response) => Ok(Reply {
                 status: response.status(),
+                location: response.header("location").map(str::to_string),
                 body: read_body(response)?,
             }),
             Err(ureq::Error::Status(status, response)) => Ok(Reply {
                 status,
+                location: response.header("location").map(str::to_string),
                 body: read_body(response).unwrap_or_default(),
             }),
             Err(ureq::Error::Transport(transport)) => Err(Error::Offline(format!(
@@ -290,10 +292,70 @@ impl ForgejoClient {
             |err| Error::message(format!("{what}: 応答を読めません: {err}")),
         )?))
     }
+    /// Forgejo answers `GET /api/v1/repos/{owner}/{repo}` with a 301 redirect
+    /// to the new repository path when `{repo}` was renamed, and creating a
+    /// new repository under the old name succeeds and replaces the redirect.
+    /// Treat only a redirect on the exact same server to another `owner/repo`
+    /// API path as "name is free"; never follow the redirect.
+    fn is_renamed_repo_redirect(&self, reply: &Reply, owner: &str, name: &str) -> bool {
+        if !matches!(reply.status, 301 | 302 | 307 | 308) {
+            return false;
+        }
+        let Some(location) = reply.location.as_deref() else {
+            return false;
+        };
+        is_renamed_repo_location(&self.base, location, owner, name)
+    }
+}
+
+fn is_renamed_repo_location(base: &str, location: &str, owner: &str, name: &str) -> bool {
+    let location = location.trim();
+    if location.is_empty() || location.contains(['\r', '\n', '\0', ' ', '?', '#', '\\']) {
+        return false;
+    }
+    let Some((_, base_rest)) = base.split_once("://") else {
+        return false;
+    };
+    let Some(base_slash) = base_rest.find('/') else {
+        return false;
+    };
+    let base_path = &base_rest[base_slash..];
+    let target_path = if location.starts_with('/') {
+        if location.starts_with("//") {
+            return false;
+        }
+        location
+    } else {
+        let (Some(base_site), Some(loc_site)) = (site_key(base), site_key(location)) else {
+            return false;
+        };
+        if base_site != loc_site {
+            return false;
+        }
+        let Some((_, loc_rest)) = location.split_once("://") else {
+            return false;
+        };
+        let Some(loc_slash) = loc_rest.find('/') else {
+            return false;
+        };
+        &loc_rest[loc_slash..]
+    };
+    let prefix = format!("{base_path}api/v1/repos/");
+    let Some(tail) = target_path.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some((target_owner, target_repo)) = tail.split_once('/') else {
+        return false;
+    };
+    if target_repo.contains('/') || !segment_ok(target_owner) || !repo_name_ok(target_repo) {
+        return false;
+    }
+    !(target_owner.eq_ignore_ascii_case(owner) && target_repo.eq_ignore_ascii_case(name))
 }
 
 struct Reply {
     status: u16,
+    location: Option<String>,
     body: Vec<u8>,
 }
 
@@ -607,9 +669,17 @@ impl ServerApi for ForgejoClient {
         if !segment_ok(owner) || !repo_name_ok(name) {
             return Ok(None);
         }
-        let repo: Option<ApiRepo> =
-            self.get_json("リポジトリの確認", &format!("repos/{owner}/{name}"))?;
-        Ok(repo.map(ServerRepo::from))
+        let path = format!("repos/{owner}/{name}");
+        let reply = self.send(self.agent.get(&self.url(&path)), None)?;
+        if reply.status == 404 || self.is_renamed_repo_redirect(&reply, owner, name) {
+            return Ok(None);
+        }
+        if reply.status != 200 {
+            return Err(self.failure("リポジトリの確認", &reply));
+        }
+        let repo: ApiRepo = serde_json::from_slice(&reply.body)
+            .map_err(|err| Error::message(format!("リポジトリの確認: 応答を読めません: {err}")))?;
+        Ok(Some(repo.into()))
     }
 
     fn project_file(&self, repo: &ServerRepo) -> Result<Option<Vec<u8>>> {
@@ -1180,9 +1250,20 @@ mod tests {
     fn serve(
         reply: fn(&str) -> (&'static str, String),
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        serve_with_location(move |line, _base| {
+            let (status, text) = reply(line);
+            (status, Some("http://elsewhere.invalid/".to_string()), text)
+        })
+    }
+
+    fn serve_with_location<F>(reply: F) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (&'static str, Option<String>, String) + Send + 'static,
+    {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/", listener.local_addr().unwrap());
+        let base_for_thread = base.clone();
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = log.clone();
         std::thread::spawn(move || {
@@ -1205,11 +1286,15 @@ mod tests {
                 head.push_str(&String::from_utf8_lossy(&body));
                 let first = head.lines().next().unwrap_or("").to_string();
                 seen.lock().unwrap().push(head);
-                let (status, text) = reply(&first);
+                let (status, location, text) = reply(&first, &base_for_thread);
+                let location_header = match location {
+                    Some(loc) => format!("Location: {loc}\r\n"),
+                    None => String::new(),
+                };
                 let mut out = stream;
                 let _ = write!(
                     out,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nLocation: http://elsewhere.invalid/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{location_header}Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
                     text.len()
                 );
             }
@@ -1590,6 +1675,179 @@ mod tests {
         let err = client.login().unwrap_err();
         assert!(matches!(err, Error::Offline(_)), "{err}");
         assert!(!err.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn renamed_repo_redirect_on_same_server_is_treated_as_free_without_following() {
+        let (other_base, other_log) = serve(|_| ("200 OK", REPO.to_string()));
+        let other_target = format!("{other_base}api/v1/repos/alice/MyWorld-old");
+        let (base, log) = serve_with_location(move |line, base| {
+            if line.starts_with("GET /api/v1/repos/alice/MyWorld ") {
+                (
+                    "301 Moved Permanently",
+                    Some("/api/v1/repos/alice/MyWorld-old".to_string()),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/Abs302 ") {
+                (
+                    "302 Found",
+                    Some(format!("{base}api/v1/repos/alice/Abs302-old")),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/Abs307 ") {
+                (
+                    "307 Temporary Redirect",
+                    Some("/api/v1/repos/bob/Abs307".to_string()),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/Abs308 ") {
+                (
+                    "308 Permanent Redirect",
+                    Some(format!("{base}api/v1/repos/alice/Abs308-renamed")),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/OtherHost ") {
+                (
+                    "301 Moved Permanently",
+                    Some(
+                        "http://forgejo.example.test/api/v1/repos/alice/OtherHost-old".to_string(),
+                    ),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/OtherPort ") {
+                (
+                    "301 Moved Permanently",
+                    Some(other_target.clone()),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/HttpsShift ") {
+                (
+                    "301 Moved Permanently",
+                    Some(
+                        base.replacen("http://", "https://", 1)
+                            + "api/v1/repos/alice/HttpsShift-old",
+                    ),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/NotApi ") {
+                (
+                    "301 Moved Permanently",
+                    Some("/alice/NotApi-old".to_string()),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/SameCase ") {
+                (
+                    "301 Moved Permanently",
+                    Some("/api/v1/repos/alice/samecase".to_string()),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/NoLocation ") {
+                ("301 Moved Permanently", None, String::new())
+            } else if line.starts_with("GET /api/v1/repos/alice/ProtoRel ") {
+                (
+                    "301 Moved Permanently",
+                    Some("//forgejo.example.test/api/v1/repos/alice/ProtoRel-old".to_string()),
+                    String::new(),
+                )
+            } else if line.starts_with("GET /api/v1/repos/alice/Status303 ") {
+                (
+                    "303 See Other",
+                    Some("/api/v1/repos/alice/Status303-old".to_string()),
+                    String::new(),
+                )
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+
+        // (a) Same-server redirects to another owner/repo API path are treated as free.
+        assert!(client.get_repo("alice", "MyWorld").unwrap().is_none());
+        assert!(client.get_repo("alice", "Abs302").unwrap().is_none());
+        assert!(client.get_repo("alice", "Abs307").unwrap().is_none());
+        assert!(client.get_repo("alice", "Abs308").unwrap().is_none());
+
+        // (b) Other redirects still stop with the URL error.
+        for name in [
+            "OtherHost",
+            "OtherPort",
+            "HttpsShift",
+            "NotApi",
+            "SameCase",
+            "NoLocation",
+            "ProtoRel",
+            "Status303",
+        ] {
+            let err = client.get_repo("alice", name).unwrap_err().to_string();
+            assert!(
+                err.contains("転送") && err.contains("URL を確認してください"),
+                "{name}: {err}"
+            );
+            assert!(!err.contains("tok-SECRET-123"), "{name}: {err}");
+        }
+
+        // (c) Redirects were never followed: neither the same-server new path
+        // nor the second server received any request or token.
+        assert!(other_log.lock().unwrap().is_empty());
+        let seen = log.lock().unwrap();
+        assert_eq!(seen.len(), 12, "{seen:?}");
+        assert!(seen
+            .iter()
+            .all(|req| !req.lines().next().unwrap().contains("-old")
+                && !req.lines().next().unwrap().contains("-renamed")
+                && !req.lines().next().unwrap().contains("/bob/")));
+    }
+
+    #[test]
+    fn renamed_repo_location_checks_scheme_host_port_prefix_and_shape() {
+        assert!(is_renamed_repo_location(
+            "https://forgejo.example.test/",
+            "/api/v1/repos/alice/MyWorld-old",
+            "alice",
+            "MyWorld",
+        ));
+        assert!(is_renamed_repo_location(
+            "https://forgejo.example.test/",
+            "https://forgejo.example.test:443/api/v1/repos/alice/MyWorld-old",
+            "alice",
+            "MyWorld",
+        ));
+        assert!(is_renamed_repo_location(
+            "https://forgejo.example.test/sub/",
+            "/sub/api/v1/repos/alice/MyWorld-old",
+            "alice",
+            "MyWorld",
+        ));
+        assert!(!is_renamed_repo_location(
+            "https://forgejo.example.test/sub/",
+            "/api/v1/repos/alice/MyWorld-old",
+            "alice",
+            "MyWorld",
+        ));
+        assert!(!is_renamed_repo_location(
+            "https://forgejo.example.test/",
+            "http://forgejo.example.test/api/v1/repos/alice/MyWorld-old",
+            "alice",
+            "MyWorld",
+        ));
+        assert!(!is_renamed_repo_location(
+            "https://forgejo.example.test/",
+            "/api/v1/repos/alice/MyWorld-old/branches",
+            "alice",
+            "MyWorld",
+        ));
+        assert!(!is_renamed_repo_location(
+            "https://forgejo.example.test/",
+            "/api/v1/repos/alice/MyWorld?x=1",
+            "alice",
+            "MyWorld",
+        ));
+        assert!(!is_renamed_repo_location(
+            "https://forgejo.example.test/",
+            "api/v1/repos/alice/MyWorld-old",
+            "alice",
+            "MyWorld",
+        ));
     }
 
     #[test]

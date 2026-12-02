@@ -57,17 +57,17 @@
 
 ### 案 A: `crates/core` を VRCLibMan の依存として取り込み、Tauri コマンドとして公開する（1 プロセス）
 
-VRCLibMan の `src-tauri/Cargo.toml` に `vcc-git-sync = { git = "…", rev = "…" }`（またはタグ）を足し、いまの `apps/desktop/src/main.rs` がしていること（`AppService` を作って `manage` し、コマンドから `spawn_blocking` で呼ぶ）を VRCLibMan 側の `commands` に移す。画面は React で作る。
+VRCLibMan の `src-tauri/Cargo.toml` に `vcc-git-sync = { git = "https://github.com/KeisXR/vcc-git-sync", rev = "…" }`（またはタグ）を足し、いまの `apps/desktop/src/main.rs` がしていること（`AppService` を作って `manage` し、コマンドから `spawn_blocking` で呼ぶ）を VRCLibMan 側の `commands` に移す。画面は React で作る。
 
 - 良い点: プロセスが 1 つで、トレイ・自動起動・更新・シングルインスタンスが 1 組になる。`crates/core` は Tauri に依存しない純粋なクレートで、`AppService` がすでに画面向けの窓口になっているので、取り込む面が狭い。版はこの変更でそろった。ライセンスが同じ。
-- 悪い点: このリポジトリが非公開のままだと、公開リポジトリの VRCLibMan が git 依存で組めない（CI も第三者のビルドも失敗する）。公開してから行う（`docs/HANDOFF.md` の「公開（OSS）の準備」）。
+- 前提・悪い点: 公開リポジトリから git 依存で参照できる必要があるが、2026-12-02 に公開リポジトリ `KeisXR/vcc-git-sync` を出したので前提は満たした。更新のたびに VRCLibMan 側で `rev` を上げる手間は残る。
 
 ### 案 B: `crates/core` を VRCLibMan のリポジトリに移し、workspace のメンバーにする（1 プロセス、1 リポジトリ）
 
 案 A と同じ形で、ソースも VRCLibMan に移す（`git subtree` などで履歴ごと）。
 
-- 良い点: 依存の版と CI が 1 か所になる。非公開の問題が無い（移すこと自体が公開になる）。
-- 悪い点: 同期エンジンのテスト（Windows で約 10 分、git と git-lfs が要る）が VRCLibMan の CI に入る。このリポジトリの CI の分け方（Windows の 4 グループ）も移す必要がある。M4〜M5 の作業が続いている間は、2 つのリポジトリで変更がぶつかる。
+- 良い点: 依存の版と CI が 1 か所になる。
+- 悪い点: 同期エンジンのテスト（Windows で約 4 分半〜、git と git-lfs が要る）が VRCLibMan の CI に入る。このリポジトリの CI の分け方（Windows の 4 グループ）も移す必要がある。M4〜M5 の作業が続いている間は、2 つのリポジトリで変更がぶつかる。
 
 ### 案 C: 別プロセスのまま、VRCLibMan から呼ぶ（2 プロセス）
 
@@ -76,11 +76,11 @@ VRCLibMan の `src-tauri/Cargo.toml` に `vcc-git-sync = { git = "…", rev = "�
 - 良い点: 今のコードをほぼそのまま使える。
 - 悪い点: トレイが 2 つ、自動起動が 2 つ、更新の仕組みが別々に残る。「統合」の利点（1 つのアプリで済む）がほとんど得られない。いまの常駐アプリには外から問い合わせる口が無く、新しく作る必要がある。
 
-### 推奨: 案 A（公開の準備が先）
+### 推奨: 案 A
 
 `crates/core` は最初から「GUI なしでテストできる純粋なクレート」として作ってあり（`docs/DESIGN.md` §14）、画面の層は `apps/desktop/src/main.rs` の約 1,400 行と静的な画面だけ。案 A なら、このリポジトリでエンジンの開発とテストを続けたまま、VRCLibMan は決まった `rev` を取り込むだけで済む。案 B は、エンジンの変更が落ち着いてから（M5 のあと）案 A から移ればよい。案 C は統合の目的に合わない。
 
-案 A の前提は、このリポジトリの公開（または、それまでの間 VRCLibMan 側で非公開の依存を扱う方法）。どちらにするかは §7 の決めてほしい点。
+案 A の前提だったこのリポジトリの公開は、2026-12-02 に `https://github.com/KeisXR/vcc-git-sync` で済んだ。
 
 ## 4. 推奨案で VRCLibMan 側に要る作業
 
@@ -164,7 +164,7 @@ VRCLibMan の `src-tauri/Cargo.toml` に `vcc-git-sync = { git = "…", rev = "�
 
 ## 7. 決めてほしいこと
 
-1. 統合の形（推奨は案 A）と、その前にこのリポジトリを公開するか。公開しないなら案 B か、VRCLibMan 側で非公開の依存を扱う方法が要る。
+1. 統合の形（推奨は案 A。公開の前提は 2026-12-02 に満たした）。
 2. 統合後の設定の置き場所（今の `vcc-git-sync` フォルダのままにするか、VRCLibMan の `app_data_dir` に移すか）。
 3. 同期オンのプロジェクトがあるときの「閉じる」の動き（バックグラウンドを強制するか、確かめてから終了するか）。
 4. Windows の通知の出し方をどちらに寄せるか。

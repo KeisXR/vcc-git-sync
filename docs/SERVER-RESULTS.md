@@ -199,6 +199,20 @@ Content-Type: application/json
 
 権限の検査は、本文の検査やリポジトリの検索より先に行われる。そのため、検査で断られれば 403 に足りない権限の名前が出て、通れば 422／404 で必ず断られる。どちらもサーバーの状態は変わらない。トークンの権限そのものを読み出す API（`GET /users/{name}/tokens`）は、パスワードでのサインインが要るので使わない。
 
+## 改名されたリポジトリの古い名前での再取り込み（2026-12-02 追記）
+
+`server/compose.yaml` で、この PC の Docker に別の試験用のサーバーを立てて確かめた（`COMPOSE_PROJECT_NAME=vcc-git-sync-fj-rename-test`、`FORGEJO_ROOT_URL=http://localhost:38282/`、`FORGEJO_BIND=127.0.0.1`、Forgejo 15.0.12）。既存の本番のサーバーには接続せず、設定（`VCC_GIT_SYNC_CONFIG`）と ALCOM の一覧（`--root`）は一時フォルダに向けた。試験の後は `docker compose down -v` で、このとき立てたものだけ片付けた。
+
+| 操作 | 結果 |
+|---|---|
+| API でリポジトリを作成 → `PATCH /api/v1/repos/vcc/<name>` で改名 → 改名前の名前へ `GET /api/v1/repos/vcc/<old>`（転送を追わない） | `301 Moved Permanently`、`Location: /api/v1/repos/vcc/<new>`（大文字小文字が違う問い合わせでも同じ 301）。その後 `POST /api/v1/user/repos` で古い名前を指定すると `201 Created` で新しい ID のリポジトリが作られ、古い転送は置き換わった |
+| CLI: 一時フォルダのプロジェクトを `sandbox-copy` → `app plan` → `app start --name RenameTrial` で取り込む | 終了コード 0、`手順: init, marker, create, protect, commit, push, release`（リポジトリ ID 3） |
+| API で `vcc/RenameTrial` を `vcc/RenameTrial-old` に改名し、`GET /api/v1/repos/vcc/RenameTrial` を確認 | `301 Moved Permanently`、`Location: /api/v1/repos/vcc/RenameTrial-old` |
+| CLI: 別の一時フォルダで同じ名前の `app plan --in-place --name RenameTrial` → `app start --in-place --name RenameTrial` | `plan` は転送エラーにならず「始められます」。`start` は終了コード 0、`手順: record-in-place, init, marker, create, protect, commit, push, release` |
+| 取り込み後の API 確認 | `vcc/RenameTrial`（新しい ID 4、非空）と `vcc/RenameTrial-old`（古い ID 3、非空）が両方存在し、`GET /api/v1/repos/vcc/RenameTrial` は `200 OK` で新しいリポジトリを返した |
+
+クライアントは転送を一切追わず（`redirects(0)`）、`GET /api/v1/repos/{owner}/{repo}` の 301／302／307／308 のうち `Location` が同じサーバー（同じ scheme・host・port とパス接頭辞）の別の `owner/repo` の API パスを指すときだけ「その名前は空き」とみなす。
+
 ## 未確認
 
 - **アプリの画面からの接続**: デスクトップアプリの画面そのものを操作して、トークンを登録し、この HTTP のサーバーと同期すること。画面の下の処理（`AppService::token_register_with`）は自動テストで、GCM が HTTP のサーバーに資格情報を渡すことは上の「Git Credential Manager と HTTP」で確かめたが、画面を通した一続きの操作はしていない。
