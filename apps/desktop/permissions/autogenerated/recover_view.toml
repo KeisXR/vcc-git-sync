@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-recover-view"
+description = "Enables the recover_view command without any pre-configured scope."
+commands.allow = ["recover_view"]
+
+[[permission]]
+identifier = "deny-recover-view"
+description = "Denies the recover_view command without any pre-configured scope."
+commands.deny = ["recover_view"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-token-register"
+description = "Enables the token_register command without any pre-configured scope."
+commands.allow = ["token_register"]
+
+[[permission]]
+identifier = "deny-token-register"
+description = "Denies the token_register command without any pre-configured scope."
+commands.deny = ["token_register"]

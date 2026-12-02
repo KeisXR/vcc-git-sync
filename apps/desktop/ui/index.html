@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vcc-git-sync</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header>
+      <h1>vcc-git-sync</h1>
+      <p id="tray" class="tray">読み込み中</p>
+      <p class="note">
+        スイッチをオンにしたプロジェクトは、変更を見つけて自動で送り、定期的に取得します。Unity が開いている間は何もしません。まだサーバーに無いプロジェクトは「取り込む」で検査・確認のあと登録して初回送信します。ALCOM の実フォルダは読むだけで、コピーを作ってから取り込みます。実フォルダと ALCOM のデータベースは変更しません。
+      </p>
+    </header>
+    <section class="panel">
+      <label>
+        設定ファイル
+        <input id="config" type="text" spellcheck="false" placeholder="空ならこのPCの標準の場所" />
+      </label>
+      <label>
+        一覧の場所
+        <input id="root" type="text" spellcheck="false" placeholder="空なら ALCOM の標準の場所（読み取り専用）" />
+      </label>
+      <button id="reload" type="button">再読み込み</button>
+    </section>
+    <section class="panel">
+      <h2>手動追加</h2>
+      <label>
+        サンドボックスのフォルダ
+        <input id="manual" type="text" spellcheck="false" placeholder="C:\vcc-git-sync-sandbox\avatar" />
+      </label>
+      <button id="add" type="button">追加</button>
+      <p class="note">追加してもスイッチはオフです。外してもフォルダと .git は残ります。</p>
+    </section>
+    <section class="panel" id="onboard-panel" hidden>
+      <h2 id="onboard-title">取り込み</h2>
+      <p class="note">
+        検査はファイルを書き換えずに行います。「初回送信」を押すと、git init と雛形の配置、サーバーへの非公開リポジトリの作成、初回送信（ロック → LFS → main → 解放）までを続けて行います。途中で止まっても作ったものは消さず、続きから再開できます。
+      </p>
+      <label>
+        リポジトリ名（英数字と - _ .）
+        <input id="onboard-name" type="text" spellcheck="false" autocomplete="off" />
+      </label>
+      <label id="onboard-dest-label" hidden>
+        <span id="onboard-dest-text">コピー先のフォルダ（存在しないか空のフォルダ）</span>
+        <input id="onboard-dest" type="text" spellcheck="false" />
+      </label>
+      <div id="onboard-body"></div>
+      <p id="onboard-progress" role="status" aria-live="polite"></p>
+      <div class="row" id="onboard-choices" hidden>
+        <button id="onboard-rename" type="button">別の名前で登録する</button>
+        <button id="onboard-clone-instead" type="button" class="secondary">サーバー側を別のフォルダに clone する</button>
+        <button id="onboard-cancel" type="button" class="secondary">やめる</button>
+      </div>
+      <div class="row">
+        <button id="onboard-check" type="button" class="secondary">この名前でもう一度確認</button>
+        <button id="onboard-run" type="button">初回送信</button>
+        <button id="onboard-close" type="button" class="secondary">閉じる</button>
+      </div>
+    </section>
+    <section class="panel" id="switch-off-panel" hidden>
+      <h2 id="switch-off-title">同期をオフにする</h2>
+      <p id="switch-off-text" class="note"></p>
+      <p class="note">
+        オフにしても、ファイル、.git、未送信の commit、退避ブランチ、サーバーのデータは消しません。このPCが持っているロックは、未送信の有無にかかわらず解放します（他のPCのロックは消しません）。
+      </p>
+      <p id="switch-off-progress" role="status" aria-live="polite"></p>
+      <div class="row">
+        <button id="switch-off-push" type="button">送信してから止める（推奨）</button>
+        <button id="switch-off-keep" type="button" class="secondary">未送信のまま止める</button>
+        <button id="switch-off-cancel" type="button" class="secondary">やめる</button>
+      </div>
+    </section>
+    <section class="panel" id="server-panel">
+      <h2>サーバーにあるプロジェクト</h2>
+      <p class="note">他のPCで取り込まれ、このPCにまだ無いプロジェクトです。clone 先は存在しないか空のフォルダだけを使います。LFS と VPM の復元が終わるまで「同期完了」にはしません。</p>
+      <button id="server-load" type="button" class="secondary">サーバーの一覧を読み込む</button>
+      <ul id="server-projects" class="projects"></ul>
+      <div id="clone-result" hidden></div>
+    </section>
+    <section class="panel" id="sync-panel">
+      <h2>同期の状態</h2>
+      <ul id="sync-states" class="projects"></ul>
+    </section>
+    <section class="panel" id="notices-panel">
+      <h2>通知</h2>
+      <ul id="notices" class="projects"></ul>
+      <button id="notices-clear" type="button" class="secondary">通知を消す</button>
+    </section>
+    <section class="panel" id="conflict-panel" hidden>
+      <h2 id="conflict-title">競合の解決</h2>
+      <p class="note">
+        ファイルごとに、このPCと相手のPCのどちらを採用するか選びます。採用しない側も退避ブランチと履歴に残ります。ファイルの中身は混ぜません。
+      </p>
+      <div id="conflict-body"></div>
+      <p id="conflict-progress" role="status" aria-live="polite"></p>
+      <div class="row">
+        <button id="conflict-all-local" type="button" class="secondary">すべてこのPCを採用</button>
+        <button id="conflict-all-remote" type="button" class="secondary">すべて相手を採用</button>
+        <button id="conflict-apply" type="button">この内容で確定</button>
+        <button id="conflict-close" type="button" class="secondary">閉じる</button>
+      </div>
+    </section>
+    <section class="panel" id="recover-panel" hidden>
+      <h2 id="recover-title">同期の途中で Unity が開かれました</h2>
+      <p class="note">
+        前回の同期は、Unity が開かれたところで止めています。Unity を閉じてから、どちらかを選んでください。自動では commit しません。どちらの場合も、次に開いたときに Unity が Library を作り直す（再インポートする）ことがあります。
+      </p>
+      <ul class="plain">
+        <li>同期をやり直す：途中だった LFS の取得とパッケージの復元をやり直します（何度行っても同じ結果になります）。そのあと自動同期に戻ります。</li>
+        <li>この状態を記録する：いまのフォルダの内容を、このPCの変更として記録（commit）します。そのあと自動同期に戻り、サーバーへ送ります。</li>
+      </ul>
+      <div id="recover-body"></div>
+      <p id="recover-progress" role="status" aria-live="polite"></p>
+      <div class="row">
+        <button id="recover-retry" type="button">同期をやり直す</button>
+        <button id="recover-record" type="button" class="secondary">この状態を記録する</button>
+        <button id="recover-close" type="button" class="secondary">閉じる</button>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>設定</h2>
+      <label>
+        変更を待つ時間（秒）
+        <input id="set-debounce" type="number" min="5" max="3600" />
+      </label>
+      <label>
+        取得の間隔（秒）
+        <input id="set-pull" type="number" min="30" max="86400" />
+      </label>
+      <label>
+        失敗後の再試行（秒）
+        <input id="set-retry" type="number" min="10" max="3600" />
+      </label>
+      <label>
+        clone・コピー先の既定フォルダ（空なら ~/vcc-git-sync-projects）
+        <input id="set-clone-root" type="text" spellcheck="false" />
+      </label>
+      <label>
+        Unity の場所（「同期して Unity を起動」で使う。空なら Unity Hub の標準の場所で、プロジェクトのバージョンを探す）
+        <input id="set-unity-path" type="text" spellcheck="false" placeholder="Unity の実行ファイル、Unity.app、または Unity Hub のエディタのフォルダ" />
+      </label>
+      <button id="settings-save" type="button">設定を保存</button>
+      <label class="check">
+        <input id="autostart" type="checkbox" />
+        ログイン時に自動で起動する（既定はオフ）
+      </label>
+    </section>
+    <section class="panel">
+      <h2>アクセストークン</h2>
+      <p id="token-state" class="note"></p>
+      <label>
+        サーバーの URL
+        <input id="token-url" type="text" spellcheck="false" placeholder="http://192.168.1.20:3000/ や https://forgejo.example.test/" />
+      </label>
+      <label>
+        ユーザー名
+        <input id="token-user" type="text" spellcheck="false" autocomplete="off" />
+      </label>
+      <label>
+        トークン
+        <input id="token-value" type="password" spellcheck="false" autocomplete="off" />
+      </label>
+      <label class="check">
+        <input id="token-allow-http" type="checkbox" />
+        このサーバーに限って、暗号化されていない http:// でトークンを送ることを許可する（LAN・VPN の中のアドレスや名前なら不要）
+      </label>
+      <button id="token-save" type="button">OS の資格情報ストアに登録</button>
+      <button id="token-forget" type="button" class="secondary">登録を削除</button>
+      <button id="server-save" type="button" class="secondary">URL とユーザー名だけ保存（ブラウザでサインインする場合）</button>
+      <p class="note">トークンはこのアプリのファイルには保存せず、OS の資格情報ストアにだけ渡します。取り込み（サーバーへのリポジトリ作成）には、トークンの権限に「repository: 読み書き」と「user: 読み書き」が要ります。</p>
+    </section>
+    <p id="message" class="message" role="status"></p>
+    <ul id="projects" class="projects"></ul>
+    <script src="app.js"></script>
+  </body>
+</html>

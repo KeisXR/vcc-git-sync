@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-onboard-in-place"
+description = "Enables the onboard_in_place command without any pre-configured scope."
+commands.allow = ["onboard_in_place"]
+
+[[permission]]
+identifier = "deny-onboard-in-place"
+description = "Denies the onboard_in_place command without any pre-configured scope."
+commands.deny = ["onboard_in_place"]

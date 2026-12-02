@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-recover-apply"
+description = "Enables the recover_apply command without any pre-configured scope."
+commands.allow = ["recover_apply"]
+
+[[permission]]
+identifier = "deny-recover-apply"
+description = "Denies the recover_apply command without any pre-configured scope."
+commands.deny = ["recover_apply"]

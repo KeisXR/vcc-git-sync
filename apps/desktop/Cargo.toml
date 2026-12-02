@@ -1,0 +1,23 @@
+[package]
+name = "vcc-git-sync-desktop"
+description = "Japanese tray and project list for the vcc-git-sync switch."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "~2.7.4", features = [] }
+
+[dependencies]
+vcc-git-sync = { path = "../../crates/core" }
+serde = { version = "1", features = ["derive"] }
+# Same minor versions as VRCLibMan (tauri 2.12, tauri-build 2.7, notification 2.8),
+# so the two apps can share one dependency tree when they are merged. The tilde
+# keeps Cargo from moving to a newer minor (2.13) before VRCLibMan does.
+tauri-plugin-notification = "~2.8.1"
+tauri = { version = "~2.12.5", features = ["wry", "compression", "custom-protocol", "tray-icon"] }
+
+[target.'cfg(windows)'.dependencies]
+# Bypass the plugin's target/debug and target/release app-id heuristic.
+notify-rust = "4.19.0"

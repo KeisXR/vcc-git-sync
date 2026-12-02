@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/cli", "apps/desktop"]
+
+[workspace.package]
+edition = "2021"
+license = "MPL-2.0"
+version = "0.1.0"
+rust-version = "1.90"

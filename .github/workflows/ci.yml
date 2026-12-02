@@ -1,0 +1,182 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to a pull request replaces the run in progress. Runs on main
+# are left to finish: they are the only ones that save the build caches
+# (see rust-cache below), and merging several pull requests in a row used
+# to cancel every one of them before it saved anything.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            group: all
+          # The Windows test suite is latency-bound (many git subprocesses
+          # and polling waits), not compile-bound: on 2026-11-06 the test
+          # step took 705s on windows-latest vs 79s on ubuntu-latest while
+          # compiling took only 38s. Split the Windows run into
+          # parallel jobs by test target so the wall clock is the slowest
+          # group instead of the sum. Group sizes use the per-target times
+          # measured in that run (m1_engine 210s, m3b_autosync 121s,
+          # m3b_service 79s, m2_lock 74s, m0_safety 62s,
+          # v11_unity_process 56s, cli_safety 52s, the rest under 6s).
+          - os: windows-latest
+            group: win-a
+          - os: windows-latest
+            group: win-b
+          - os: windows-latest
+            group: win-c
+          - os: windows-latest
+            group: win-d
+          # fmt + clippy for Windows live in their own job so they run in
+          # parallel with the test groups instead of serializing into one.
+          - os: windows-latest
+            group: win-check
+          # macOS is a target platform (the MacBook side of the sync), so
+          # check that the workspace compiles there and passes clippy.
+          # The repo is private and macOS minutes bill at 10x, so this job
+          # does not run the test suite; tests run on the real MacBook.
+          - os: macos-latest
+            group: mac-check
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # One cache per matrix group. rust-cache builds its key from the job
+      # id, the OS and Cargo.lock, and every entry of this matrix has the
+      # job id `test`, so without `key` the five Windows groups shared one
+      # cache: whichever saved first won, the post step of the others said
+      # "Cache up-to-date", and they rebuilt their own test binaries on
+      # every run (on 2026-12-01 win-c spent about 230 of 396 seconds
+      # compiling the desktop tests each time). A `shared-key` across
+      # groups is the opposite mistake (PR #19: win-a clippy 342s with a
+      # shared key vs 102s before).
+      #
+      # Only main saves. A pull request reads main's caches, and its own
+      # saves would be branch-scoped copies that push main's out of the
+      # 10 GB limit.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Exclude build, cargo and temp dirs from Windows Defender
+        if: runner.os == 'Windows'
+        # Real-time scanning of the many small files a git-heavy test
+        # suite creates is a known slowdown on the hosted Windows
+        # runners. Best effort: if the runner image refuses the change,
+        # keep going without it.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:TEMP"
+          Add-MpPreference -ExclusionProcess "git.exe", "cargo.exe", "rustc.exe", "link.exe"
+          Write-Host "Defender exclusions requested for workspace, cargo home and TEMP"
+      - name: Install git-lfs
+        run: |
+          if ! git lfs version >/dev/null 2>&1; then
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              choco install git-lfs -y
+            elif [ "$RUNNER_OS" = "macOS" ]; then
+              brew install git-lfs
+            else
+              sudo apt-get update
+              sudo apt-get install -y git-lfs
+            fi
+          fi
+          git lfs install
+      - name: Install Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            file \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf
+      # fmt, the UI tests and clippy run once per OS (in the win-check
+      # job on Windows), not in every split job.
+      # The Windows groups below name their test targets by hand. A new
+      # file in crates/core/tests that nobody adds to a group would run on
+      # Linux only, which is how the M4 tests went unrun on Windows.
+      - name: Every core test target is in a Windows group
+        if: matrix.group == 'all'
+        run: |
+          missing=0
+          for file in crates/core/tests/*.rs; do
+            name=$(basename "$file" .rs)
+            if ! grep -Eq -- "--test $name([^a-z0-9_]|\$)" .github/workflows/ci.yml; then
+              echo "::error file=$file::$name is not in any Windows group in ci.yml"
+              missing=1
+            fi
+          done
+          exit $missing
+      - name: fmt
+        if: matrix.group == 'all' || matrix.group == 'win-check'
+        run: cargo fmt --all -- --check
+      - uses: actions/setup-node@v4
+        if: matrix.group == 'all' || matrix.group == 'win-check'
+        with:
+          node-version: '22'
+      - name: UI regressions
+        if: matrix.group == 'all' || matrix.group == 'win-check'
+        run: node --test apps/desktop/ui/app.test.cjs
+      - name: clippy
+        if: matrix.group == 'all' || matrix.group == 'win-check' || matrix.group == 'mac-check'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        if: matrix.group != 'win-check' && matrix.group != 'mac-check'
+        run: |
+          case "${{ matrix.group }}" in
+            all)
+              cargo test --workspace
+              ;;
+            win-a)
+              cargo test -p vcc-git-sync --test m1_engine --test m2_lock
+              ;;
+            win-b)
+              cargo test -p vcc-git-sync \
+                --test m3a_registry \
+                --test m3b_autosync \
+                --test m3b_credentials \
+                --test m3b_process \
+                --test m3b_service \
+                --test m3c_switch
+              ;;
+            win-c)
+              cargo test -p vcc-git-sync --lib --test m0_safety --test v11_unity_process
+              cargo test -p vcc-git-sync-cli
+              cargo test -p vcc-git-sync-desktop
+              ;;
+            win-d)
+              cargo test -p vcc-git-sync \
+                --test m4_forgejo \
+                --test m4_onboard \
+                --test m4_service \
+                --test m5_restore \
+                --test missing_git_lfs
+              ;;
+          esac

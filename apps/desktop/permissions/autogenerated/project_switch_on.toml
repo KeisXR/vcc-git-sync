@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-project-switch-on"
+description = "Enables the project_switch_on command without any pre-configured scope."
+commands.allow = ["project_switch_on"]
+
+[[permission]]
+identifier = "deny-project-switch-on"
+description = "Denies the project_switch_on command without any pre-configured scope."
+commands.deny = ["project_switch_on"]

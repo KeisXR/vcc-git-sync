@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-onboard-abandon"
+description = "Enables the onboard_abandon command without any pre-configured scope."
+commands.allow = ["onboard_abandon"]
+
+[[permission]]
+identifier = "deny-onboard-abandon"
+description = "Denies the onboard_abandon command without any pre-configured scope."
+commands.deny = ["onboard_abandon"]

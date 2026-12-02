@@ -1,0 +1,125 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Yu Gothic UI", sans-serif;
+  background: #f4f1ea;
+  color: #1d1a16;
+}
+
+body {
+  margin: 0;
+  padding: 24px;
+}
+
+h1,
+h2 {
+  margin: 0 0 8px;
+  font-weight: 650;
+}
+
+h1 {
+  font-size: 28px;
+}
+
+h2 {
+  font-size: 16px;
+}
+
+.tray {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+.note {
+  margin: 0;
+  color: #5c564e;
+  line-height: 1.5;
+}
+
+.panel,
+.project {
+  margin-top: 16px;
+  padding: 16px;
+  background: #fffdf8;
+  border: 1px solid #ddd4c4;
+  border-radius: 12px;
+}
+
+label {
+  display: block;
+  margin-bottom: 12px;
+}
+
+input {
+  display: block;
+  width: min(100%, 640px);
+  margin-top: 4px;
+  padding: 8px 10px;
+  border: 1px solid #c8bfb0;
+  border-radius: 8px;
+  font: inherit;
+}
+
+button {
+  margin: 0 8px 8px 0;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: #245c49;
+  color: white;
+  font: inherit;
+  cursor: pointer;
+}
+
+button.secondary {
+  background: #ece4d6;
+  color: #1d1a16;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.message {
+  min-height: 1.4em;
+  white-space: pre-wrap;
+}
+
+.projects {
+  list-style: none;
+  padding: 0;
+}
+
+.path,
+.reason {
+  margin: 4px 0;
+  color: #5c564e;
+  word-break: break-all;
+}
+
+/* A sync failure keeps Git's output on its own "詳細:" line. */
+.reason {
+  white-space: pre-wrap;
+}
+
+.tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ece4d6;
+  font-size: 13px;
+}
+
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.check { display: flex; align-items: center; gap: 6px; }
+.conflict-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.conflict-table th, .conflict-table td { border: 1px solid #d8d4c8; padding: 6px; vertical-align: top; text-align: left; }
+.side-host { font-weight: 600; }
+[hidden] { display: none !important; }
+.check { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.check input { display: inline-block; width: auto; margin: 0; padding: 0; }
+.conflict-table td .check { white-space: nowrap; }
+h3 { margin: 12px 0 4px; font-size: 14px; font-weight: 650; }
+.plain { margin: 0; padding-left: 20px; color: #5c564e; line-height: 1.5; word-break: break-all; }
+.stop { color: #9b2c1f; }

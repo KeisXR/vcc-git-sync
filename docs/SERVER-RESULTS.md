@@ -1,0 +1,212 @@
+# 同期先サーバー（`server/`）の確認結果
+
+`server/compose.yaml` で立てる Forgejo を、この Windows PC の Docker（Docker 29.6.2、Docker Compose v5.3.1）で、何も無い状態から立てて確かめた（2026-12-02）。
+確かめたのは、この PC の Docker に立てた試験用のサーバーだけで、既存の本番のサーバーには接続していない。試験の後、試験用のコンテナとボリュームは `docker compose down -v` で片付けた。
+
+立て方・使い方は [`server/README.md`](../server/README.md)。
+
+## 版の選び方
+
+Forgejo の公式のリリース一覧（https://forgejo.org/releases/ 、Codeberg の releases API）で 2026-12-02 に確認した。
+
+| 系列 | 最新 | サポート |
+|---|---|---|
+| 17.x（安定版） | 17.0.2（2026-11-18） | 2027-01-28 まで |
+| 15.x（長期サポート版） | 15.0.12（2026-11-18） | 2027-07-15 まで |
+
+既定は **15.0.12** に固定した（`.env` の `FORGEJO_VERSION` で変えられる）。理由:
+
+- 家のサーバーは更新の頻度が低いので、サポートの長い長期サポート版が向く。
+- このリポジトリのコードと試験（`docs/M0-RESULTS.md`、`docs/M4-RESULTS.md`）は 15.0.11 で確かめている。15.0.12 は同じ系列の修正版。
+
+## データベース: SQLite で足りるか
+
+足りると判断した。
+
+- データベースに入るのは、ユーザー・リポジトリ・トークン・ブランチ保護などの小さな情報。リポジトリの中身と LFS の実体はファイルとして置かれ、データベースを通らない。
+- 利用は個人〜数人、同時に送るのは数台まで。Forgejo の SQLite は WAL モードで動いていた（`forgejo.db-wal` があった）。
+- PostgreSQL を足すと、コンテナ・メモリ・更新・バックアップの手順が1つずつ増える。
+- 数十人で使う、多くの PC が同時に送り続ける、といった使い方になったら PostgreSQL を考える。
+
+## 手順と観察
+
+試験用の `.env` は次の値（ポートは既存と重ならない `38080`、この PC からだけ届く `127.0.0.1`）。
+
+```
+COMPOSE_PROJECT_NAME=vcc-git-sync-fj-test
+FORGEJO_ROOT_URL=http://localhost:38080/
+FORGEJO_HTTP_PORT=38080
+FORGEJO_BIND=127.0.0.1
+```
+
+トークンはファイルから読み、`curl -H @<ファイル>` と、環境変数を読む Git の資格情報ヘルパーで渡した。コマンドラインと URL には出していない。
+
+### 1. 何も無い状態から立てる
+
+| 確認 | 結果 |
+|---|---|
+| `docker compose up -d`（ボリュームなしから） | 約7秒で `prepare` → `forgejo`（healthy）→ `init` の順に済んだ。ブラウザの初期設定画面は通らない（`INSTALL_LOCK=true`） |
+| `docker compose logs init` | 管理者 `vcc`、自動生成のパスワード（24文字）、トークン（scopes: `write:repository,write:user`）が表示された |
+| `app.ini` | `SECRET_KEY` は空で、`SECRET_KEY_URI = file:/data/gitea/secret_key`（`prepare` が作った 64 文字の鍵、`0600`）。`INTERNAL_TOKEN`・`JWT_SECRET`・`LFS_JWT_SECRET` は Forgejo が自分で作って書いた |
+| Forgejo のログ | エラー（`[E]`）・警告（`[W]`）なし |
+| `docker compose rm -f init` → `up -d` | `init: already set up (…). Nothing to do.`。ユーザーは1人のまま |
+| `docker compose restart forgejo` → `up -d` | 同上。`prepare` は鍵を作り直さない（「created」のログは初回の1回だけ） |
+| サインインせずに API | `403 Only signed in user is allowed to call APIs.`（`REQUIRE_SIGNIN_VIEW`） |
+| `docker compose config`（`.env` なし） | `required variable FORGEJO_ROOT_URL is missing a value: set FORGEJO_ROOT_URL in .env (README step 2)` で止まる |
+
+最初の試作では、2つの問題があったので直した。
+
+- `init` が `/data/.vcc-git-sync-init-done` を書けなかった（`/data` は root の持ち物で、`init` は uid 1000 で動く）。印は `/data/gitea/` に置くようにした。このとき、ユーザーとトークンは作られた後で印だけが書けなかったので、もう一度 `up` すると「ユーザーはもうある」経路に入り、ユーザーを作り直さずにトークンだけを別名（日時つき）で発行して印を書いた。途中で止まったときの再開も、この経路で確かめたことになる。
+- ブラウザの初期設定を飛ばすと、Forgejo のイメージは `SECRET_KEY` を空のままにする。`prepare` が乱数の鍵をボリュームに置き、`SECRET_KEY_URI` で読ませるようにした。
+
+### 2. トークン・API・git・LFS
+
+| 確認 | 結果 |
+|---|---|
+| `GET /api/v1/user`（発行したトークン） | `vcc`、管理者 |
+| `POST /api/v1/user/repos`（`private: true`、`default_branch: main`） | 201。非公開 |
+| git push（60MB のダミーを LFS に） | `Uploading LFS objects: 100% (1/1), 60 MB` → `[new branch] main -> main` |
+| clone | LFS の実体の SHA-256 が元と一致 |
+| 2.3GB（2,300,000,000 バイト）の1ファイルを LFS に push → clone | push 約19秒、clone 約43秒。SHA-256 が一致。1ファイルの大きさの上限（2GiB の境目を含む）に当たらなかった |
+| `FORGEJO_ROOT_URL` を実際と違う `http://forgejo.example.test:38080/` にして、`http://localhost:38080/` から push | git の通信は通るが LFS が `LFS: Put "http://forgejo.example.test:38080/…": dial tcp: lookup forgejo.example.test: no such host` で失敗し、push 全体が終了コード 1。README の注意の根拠 |
+| `write:repository` だけのトークン | ブランチ保護の作成・一覧は通った（下の表）。`GET /user` などの範囲は `docs/M4-RESULTS.md` と同じ |
+
+### 3. このリポジトリのツールで同期する
+
+**`m4_forgejo`（実サーバー向けの統合試験）**: 合格（約27秒）。
+
+```sh
+VCC_GIT_SYNC_M4_FORGEJO_USER=vcc VCC_GIT_SYNC_M4_FORGEJO_URL=http://localhost:38080/ \
+VCC_GIT_SYNC_M4_FORGEJO_TOKEN=… VCC_GIT_SYNC_M4_FORGEJO_REPO_TOKEN=… \
+  cargo test -p vcc-git-sync --test m4_forgejo
+```
+
+取り込み（リポジトリ作成 → ロック → LFS → `main` → 解放）、同名の判定、一覧、clone と LFS の復元が、この構成のサーバーで通った。`VCC_GIT_SYNC_M4_FORGEJO_USER` を付けないと、試験に書かれた既定のユーザー名と合わずに失敗する（試験側の既定値の問題で、サーバーの問題ではない）。
+
+**CLI（`target/release/vcc-git-sync.exe`）**: 一時フォルダに Unity プロジェクトの形のフォルダ（`ProjectVersion.txt`、Force Text の `EditorSettings.asset`、`Packages/*.json`、`.meta` つきの 40MB の PNG とテキスト）を作り、次の順で通った。リポジトリは API で作り、`main` には先に下のブランチ保護をかけておいた。
+
+1. A: `sandbox-copy` → `sync init` → `sync commit` → `sync push --remote <URL>` … `steps: lock-acquire, lfs-push, git-push`、「ロックを解放した」。サーバーの ref は `HEAD` と `refs/heads/main` だけ（ロックは残らない）。
+2. B: `GIT_LFS_SKIP_SMUDGE=1 git clone` → `sandbox-mark` → `lfs-status`（ポインタのままなので不完全と出る）→ `sync pull` … `steps: fetch, lfs-fetch, lfs-checkout`。その後の `lfs-status` は「LFS restore checks passed」、PNG の SHA-256 が一致。
+3. B で編集 → `sync push`（`commit, lock-acquire, lfs-push, git-push`）→ A で `sync pull`（`fetch, merge, lfs-fetch, lfs-checkout`）。A に B の変更が届いた。
+
+**止まったところ**: CLI の `--token-env` では認証が通らなかった（`fatal: could not read Username for 'http://localhost:38080': terminal prompts disabled`）。CLI は、トークンを `https://` のサーバーにだけ渡す作りになっている（`crates/core/src/git_ops.rs` の `token_host`）。平文の HTTP にトークンを流さないための意図的な制限で、CLI は直していない。上の確認は、`--token-env` を使わず、一時的なグローバル設定（`GIT_CONFIG_GLOBAL`、`GIT_CONFIG_NOSYSTEM=1`）に「環境変数からトークンを読む資格情報ヘルパー」と LFS のフィルタを書いて行った（`m4_forgejo` と同じやり方。トークンは引数に出ない）。
+
+常駐アプリは OS の資格情報ストア（Windows では Git Credential Manager）を使う。この PC の GCM 2.7.3 に、保存されていない `http://localhost:38080` の資格情報を画面なしで問い合わせると、`use of unencrypted HTTP remote URLs is not recommended` という警告を出したうえで、通常どおり問い合わせを続けた（HTTP を拒否はしなかった）。アプリの画面からトークンを登録して HTTP のサーバーと同期することは試していない（下の「未確認」）。
+
+### 4. バックアップと戻し
+
+| 確認 | 結果 |
+|---|---|
+| 動かしたまま `docker compose run --rm backup` | 約4秒、235MB の `.tar`。データベースは `sqlite3 .backup` で写す |
+| `stop forgejo` → `backup` → `start forgejo` | 約5秒、235MB |
+| バックアップの後に、リポジトリ `after-backup` を作った | （戻した後に消えていることを見るため） |
+| データの入ったボリュームに、`--overwrite` なしで `restore` | `restore: the volume already has data. …` で終了コード 3。何も変えない |
+| `docker compose down -v`（ボリュームを消す）→ `restore <ファイル>` → `up -d` | **1回目は失敗**: Forgejo が `attempt to write a readonly database` で起動しなかった。`backup` は root で動くので、写したデータベースが root の持ち物になっていた。`backup.sh` と `restore.sh` の両方で持ち主を uid 1000 に直した |
+| 直した後、同じ手順（`--overwrite` つき、と、`down -v` 後の空のボリュームへの両方） | `init: already set up`。リポジトリの一覧はバックアップの時点に戻り、`after-backup` は無い。発行済みのトークンがそのまま使えた。ブランチ保護も残っていた。60MB の LFS ファイルを clone して SHA-256 が一致、`git lfs fsck` OK。CLI で同期したリポジトリの履歴（2コミット）と 40MB の PNG も一致 |
+| 戻した後に push | 20MB の LFS を含む push が通り、別に clone して一致。データベースに書けている |
+
+止めずに取ったバックアップ（1行目）からの戻しは試していない。戻しの確認は、止めて取ったものだけ。
+
+### 5. パスワードとトークンの操作
+
+| 確認 | 結果 |
+|---|---|
+| `docker compose exec -u git forgejo forgejo admin user generate-access-token …` | 追加のトークンを発行できた（`--config` は要らない） |
+| `… admin user change-password --username vcc --password … ` | 変わるが、次の API で `You must change your password` になる。`--must-change-password=false` を付けると、そのまま使えた。README には付けた形を書いた |
+
+## ブランチ保護（DESIGN §6.6）
+
+### 呼ぶ API
+
+リポジトリを作った直後（`main` がまだ無い空のリポジトリでもよい）に、次を1回呼ぶ。
+
+```
+POST /api/v1/repos/{owner}/{repo}/branch_protections
+Content-Type: application/json
+
+{"rule_name": "main", "enable_push": true, "apply_to_admins": true}
+```
+
+- 成功は `201`。本文は作った規則（`rule_name`、`enable_push`、`apply_to_admins` など）。
+- 同じ名前の規則がもうあるときは `403 {"message":"Branch protection already exist"}`。アプリは、これを「かかっている」として扱える。中身を揃えたいときは `PATCH /api/v1/repos/{owner}/{repo}/branch_protections/main` に同じ項目（`rule_name` 以外）を送ると `200`。
+- 確かめるときは `GET /api/v1/repos/{owner}/{repo}/branch_protections`（配列）。
+- 要る権限: `write:repository` だけのトークンで、作成も一覧も通った（リポジトリの持ち主として）。アプリのトークン（`write:repository,write:user`）で足りる。
+- 項目の意味:
+  - `rule_name: "main"` … `main` だけに当てる。ロック ref（`refs/vcc-git-sync/lock`）と退避ブランチ（`vcc-git-sync/conflict/…`）には当たらない（DESIGN §6.6 のとおり）。
+  - `enable_push: true` … 書き込み権限のある人は、通常の（fast-forward の）push ができる。`false` にすると、だれも push できなくなる。
+  - `apply_to_admins: true` … 管理者にも当てる。この構成ではアプリのユーザーが管理者なので付けておく。ただし、強制 push の拒否は、付けなくても管理者に効いた（下の表）。
+  - Forgejo 15 の API には、強制 push を許す項目（Gitea の `enable_force_push` のようなもの）は無い（この版の `/swagger.v1.json` の `CreateBranchProtectionOption` で確認）。保護されたブランチへの強制 push は、いつも拒否される。
+
+### 試した結果
+
+試験用のリポジトリ（`vcc` の非公開リポジトリ）で、`main` を push してから保護をかけ、git から直接試した。比較のため、`main` に当たらない規則だけのリポジトリでも同じことをした。
+
+| 操作 | 保護なし | `{"rule_name":"main","enable_push":true}` | `…,"apply_to_admins":true}` |
+|---|---|---|---|
+| `main` へ通常の push（30MB の新しい LFS ファイルを含む） | 通る | 通る | 通る |
+| `main` へ `--force` | 通る（`forced update`） | **拒否** `Forgejo: branch main is protected from force push` | **拒否**（同じ） |
+| `main` へ `--force-with-lease` | 通る | **拒否**（同じ） | **拒否**（同じ） |
+| `main` の削除（`git push origin :refs/heads/main`） | 拒否 `branch main is the default branch and cannot be deleted` | 拒否（同じ文言） | 拒否（同じ文言） |
+| API で `main` を削除（`DELETE /repos/…/branches/main`） | – | – | `403 can not delete default branch` |
+| `refs/vcc-git-sync/lock` の作成（`--force-with-lease=refs/vcc-git-sync/lock:`） | – | 通る | 通る |
+| ロックの更新（親の無い別のコミットへ。`--force-with-lease=…:<前の OID>`） | – | 通る（`forced update`） | 通る |
+| ロックの削除（`--force-with-lease=…:<今の OID>`） | – | 通る。その後の `ls-remote` に出ない | 通る |
+| 退避ブランチ `vcc-git-sync/conflict/pc/…` の作成 | – | 通る | 通る |
+| clone して LFS の実体を確認 | – | 一致 | 一致 |
+
+- `main` の削除は、保護が無くても「既定のブランチ」として Forgejo が拒否した。保護による削除の禁止は、既定でないブランチで確かめた。`side` に `{"rule_name":"side","enable_push":true,"apply_to_admins":true}` をかけると、git からの削除は `branch side is protected from deletion`、API からの削除は `403 branch protected` で拒否された。保護の無い `side2` は git から削除できた。つまり、だれかが既定のブランチを `main` 以外に変えても、保護が `main` の削除を止める。
+- **空のリポジトリに先に保護をかけてもよい**: 作った直後の空のリポジトリに保護をかけ、その後で `main` を初回 push（`--force-with-lease=refs/heads/main:`、5MB の LFS つき）すると通った。アプリが「作成 → 保護 → 初回送信」の順で呼んでも、初回送信は止まらない。
+- **CLI の同期も保護の下で通った**: 上の「3. CLI」は、`apply_to_admins: true` の保護をかけたリポジトリで行った（ロックの取得・解放、LFS、`main` の送信、相手側の pull）。
+
+### アプリへの組み込み（2026-12-02）
+
+上の覚え書きのとおり、アプリに入れた（`ServerApi::protect_main`、DESIGN §6.6）。取り込みでリポジトリを作った直後（初回送信の前）にかけ、`403 Branch protection already exist` は成功として扱い、失敗しても取り込みは止めずに警告を出す。保護をかける前に作ったリポジトリは、2台目が clone するときに `GET` で確かめて、無ければかける。
+
+## HTTP のサーバーでのトークン・保護・登録の確認（2026-12-02 追記）
+
+`server/compose.yaml` で、この PC の Docker に別の試験用のサーバーを立てて確かめた（`COMPOSE_PROJECT_NAME=vcc-git-sync-fj-smooth`、`FORGEJO_ROOT_URL=http://localhost:38181/`、`FORGEJO_BIND=127.0.0.1`、Forgejo 15.0.12）。既存の本番のサーバーには接続していない。試験の後は `docker compose down -v` で、このとき立てたものだけ片付けた。トークンはファイルから読み、引数と URL には出していない。
+
+### CLI で1台目の取り込みから2台目の受け取りまで（HTTP、`--token-env`）
+
+一時フォルダに Unity の形のフォルダ（`ProjectVersion.txt`、Force Text、`Packages/*.json`、5MB の PNG と `.meta`）を作り、`sandbox-copy` したもので行った。
+
+| 操作 | 結果 |
+|---|---|
+| `app plan --server http://localhost:38181/ --user vcc --token-env TOK` | 標準エラーに「注意: この接続は暗号化されていません。家の LAN や VPN の中だけで使ってください。」を1回。「始められます」 |
+| `app start`（同じ引数） | `手順: init, marker, create, protect, commit, push, release`。終了コード 0 |
+| `GET …/branch_protections` | `"rule_name":"main","enable_push":true`（作成の直後、初回送信の前にかかっていた） |
+| 2台目: `git clone`（LFS は取らない）→ `sandbox-mark` → `sync pull --token-env TOK --remote http://localhost:38181/…` | `steps: fetch, lfs-fetch, lfs-checkout`、`lfs: complete`。PNG の SHA-256 が1台目と一致。トークンは資格情報ヘルパーで、`http://localhost:38181` にだけ渡った |
+| 2台目から `main` へ `git push --force` | `Forgejo: branch main is protected from force push` で拒否 |
+| `sync pull --token-env TOK --remote http://forgejo.example.test:38181/…`（LAN の外の名前） | トークンを読む前に「…LAN や VPN の中のアドレスに見えないので、トークンを送りません。…https:// にするか、…許可してください」で止まった |
+
+前の「止まったところ」（`--token-env` が HTTP で認証に失敗する）は、これで解消した。
+
+### Git Credential Manager と HTTP（常駐アプリの経路）
+
+常駐アプリは、トークンを `git credential approve` で OS の資格情報ストア（Windows では GCM 2.7.3）に渡し、同期は GCM から受け取る。この経路を、git を直接使って確かめた。`protocol=http`・`host=localhost:38181` で `approve` → 通常の設定のまま `git ls-remote http://localhost:38181/vcc/…` が成功（GCM が HTTP のサーバーにも資格情報を渡した）→ `git credential reject` で消し、`git credential fill` が何も返さないこと、`cmdkey /list` に残っていないことを確かめた。GCM は「host provider の自動判定に時間がかかった」という警告を出すが、動作は変わらない。
+
+### 登録のときの確かめ方（トークンの権限）
+
+権限の違うトークンを `forgejo admin user generate-access-token` で作り、書き込みをしない問い合わせで見分けられることを確かめた（このリポジトリの `ForgejoClient::check_access` が使う方法。`m4_forgejo` をこのサーバーに向けて、すべてのトークンと `write:repository` だけのトークンで合格）。
+
+| 要求 | すべて（`write:repository,write:user`） | `write:repository` | `read:repository,read:user` | `write:user` | 無効なトークン |
+|---|---|---|---|---|---|
+| `GET /version` | 200 | 200 | 200 | 200 | 401（認証なしは 403） |
+| `GET /user` | 200 | 403 `[read:user]` | 200 | 200 | 401 |
+| `GET /repos/search?limit=1` | 200 | 200 | 200 | 403 `[read:repository]` | — |
+| `POST /user/repos` に `{}` | **422** `[Name]: Required`（作られない） | 403 `[write:user]` | 403 `[write:user]` | 403 `[write:repository]` | — |
+| `POST /repos/vcc/<無い名前>/branch_protections` に `{}` | 404 | 404 | 403 `[write:repository]` | 403 `[write:repository]` | — |
+
+権限の検査は、本文の検査やリポジトリの検索より先に行われる。そのため、検査で断られれば 403 に足りない権限の名前が出て、通れば 422／404 で必ず断られる。どちらもサーバーの状態は変わらない。トークンの権限そのものを読み出す API（`GET /users/{name}/tokens`）は、パスワードでのサインインが要るので使わない。
+
+## 未確認
+
+- **アプリの画面からの接続**: デスクトップアプリの画面そのものを操作して、トークンを登録し、この HTTP のサーバーと同期すること。画面の下の処理（`AppService::token_register_with`）は自動テストで、GCM が HTTP のサーバーに資格情報を渡すことは上の「Git Credential Manager と HTTP」で確かめたが、画面を通した一続きの操作はしていない。
+- **macOS・Linux・NAS で立てること**: 試したのは Windows の Docker（Docker Desktop の Linux コンテナ）だけ。スクリプトはすべてイメージの中の BusyBox で動くので、OS による違いは小さいと見ているが、試していない。SELinux のある Linux では、`./scripts` のマウントに `:z` が要る可能性がある。
+- **止めずに取ったバックアップからの戻し**（取れることだけは確かめた）。
+- **`forgejo dump`**: 使っていない。ボリュームを写す方法だけを用意した。
+- **版の更新**（15.0.12 から先へ）と、別の系列（17.x）での動作。
+- **LAN の別の PC からの接続**: 試験は `127.0.0.1` だけに公開して、同じ PC から行った。`FORGEJO_BIND=0.0.0.0` で別の PC から届くことは試していない。
+- **外へ出す構成**（リバースプロキシ、Tailscale、Cloudflare Tunnel）: README で案内しただけ。Cloudflare の 100MB の上限は Cloudflare の公開情報によるもので、試していない。
+- **数台からの同時の送信**と、SQLite での負荷。
+- **Web 画面でのブランチ保護の設定**: API でだけ確かめた。

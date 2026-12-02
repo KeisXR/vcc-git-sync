@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-unity-launch"
+description = "Enables the unity_launch command without any pre-configured scope."
+commands.allow = ["unity_launch"]
+
+[[permission]]
+identifier = "deny-unity-launch"
+description = "Denies the unity_launch command without any pre-configured scope."
+commands.deny = ["unity_launch"]

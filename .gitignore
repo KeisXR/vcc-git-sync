@@ -1,0 +1,7 @@
+/target
+/server/.env
+**/*.rs.bk
+*.vcc-git-sync-sandbox.json
+apps/desktop/gen/
+/node_modules
+/server/backups/

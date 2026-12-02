@@ -1,0 +1,53 @@
+# vcc-git-sync template
+# Packages/ の中身は既定で同期しない。各 PC で vrc-get resolve する。
+# 手制作（vpm-manifest に無い）と、package.json が locked の name/version と
+# 一致しないフォルダは commit 時に管理ブロックで追跡に戻す。
+# packages-lock.json の embedded / file: では判定しない。
+# --track-packages-content のときだけ全部追跡する。
+
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+
+sysinfo.txt
+crashlytics-buildid.txt
+
+.vs/
+.gradle/
+ExportedObj/
+.consulo/
+.idea/
+
+# Packages/manifest.json, Packages/packages-lock.json, and
+# Packages/vpm-manifest.json stay tracked. Package directories do not,
+# unless the managed block un-ignores a local package.
+# >>> vcc-git-sync managed: VPM packages (自動生成。手で編集しない) >>>
+# package.json の name/version が vpm-manifest.json の locked と一致するフォルダは同期しない。
+/Packages/*
+!/Packages/manifest.json
+!/Packages/packages-lock.json
+!/Packages/vpm-manifest.json
+# <<< vcc-git-sync managed <<<

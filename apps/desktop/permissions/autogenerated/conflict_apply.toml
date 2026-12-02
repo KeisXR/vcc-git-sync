@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-conflict-apply"
+description = "Enables the conflict_apply command without any pre-configured scope."
+commands.allow = ["conflict_apply"]
+
+[[permission]]
+identifier = "deny-conflict-apply"
+description = "Denies the conflict_apply command without any pre-configured scope."
+commands.deny = ["conflict_apply"]

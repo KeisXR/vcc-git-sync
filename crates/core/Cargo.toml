@@ -1,0 +1,30 @@
+[package]
+name = "vcc-git-sync"
+description = "ALCOM project listing and the M1 git sync engine."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+unicode-normalization = "0.1"
+uuid = { version = "1.29.3", features = ["v4"] }
+fd-lock = "4.0.2"
+# Kept on 6.1.1 although the Rust 1.83 limit is gone: 7 to 9 change the
+# Windows and macOS watchers, and moving a watched project folder (T18) depends
+# on how they open it. Upgrade together with a check on real PCs.
+notify = { version = "=6.1.1", default-features = false, features = ["macos_fsevent"] }
+# HTTPS for the Forgejo API (M4). rustls with the bundled web roots; no OpenSSL.
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "json"] }
+zeroize = "1.9.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled"] }

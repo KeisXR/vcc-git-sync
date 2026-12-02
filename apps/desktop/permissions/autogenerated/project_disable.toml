@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-project-disable"
+description = "Enables the project_disable command without any pre-configured scope."
+commands.allow = ["project_disable"]
+
+[[permission]]
+identifier = "deny-project-disable"
+description = "Denies the project_disable command without any pre-configured scope."
+commands.deny = ["project_disable"]

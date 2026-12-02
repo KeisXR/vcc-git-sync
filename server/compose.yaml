@@ -1,0 +1,123 @@
+# Forgejo server for vcc-git-sync (see server/README.md).
+#
+#   cp .env.example .env      # set FORGEJO_ROOT_URL at least
+#   docker compose up -d
+#   docker compose logs init  # admin password and app token, shown once
+#
+# - One HTTP port, no SSH. Meant for a home LAN or a VPN. To expose it
+#   beyond that, put HTTPS in front (README "外へ出すとき").
+# - SQLite + Git LFS. All data (repositories, LFS objects, database, config)
+#   lives in the named volume `forgejo-data`.
+# - `prepare` runs before Forgejo and writes a random SECRET_KEY into the
+#   volume the first time.
+# - `init` runs after Forgejo is healthy, creates the admin user and an
+#   access token for the app the first time only, then exits. A marker
+#   file in the volume keeps it from running twice.
+# - `backup` and `restore` only run when called:
+#     docker compose run --rm backup      (stop forgejo first, README)
+#     docker compose run --rm restore <file>
+
+name: ${COMPOSE_PROJECT_NAME:-vcc-git-sync-forgejo}
+
+x-forgejo-image: &forgejo-image
+  # LTS line (supported until 2027-07-15). README "更新のしかた".
+  image: codeberg.org/forgejo/forgejo:${FORGEJO_VERSION:-15.0.12}
+
+services:
+  prepare:
+    <<: *forgejo-image
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "tr -d '\\r' < /scripts/prepare.sh | /bin/sh -s"]
+    volumes:
+      - forgejo-data:/data
+      - ./scripts:/scripts:ro
+
+  forgejo:
+    <<: *forgejo-image
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      # Skip the browser installer; Forgejo sets itself up from these.
+      FORGEJO__security__INSTALL_LOCK: "true"
+      # Written by `prepare` on the first start (scripts/prepare.sh).
+      FORGEJO__security__SECRET_KEY_URI: file:/data/gitea/secret_key
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__database__PATH: /data/gitea/forgejo.db
+      # Must be the address the PCs actually use (LFS uploads go there).
+      FORGEJO__server__ROOT_URL: ${FORGEJO_ROOT_URL:?set FORGEJO_ROOT_URL in .env (README step 2)}
+      FORGEJO__server__HTTP_PORT: "3000"
+      FORGEJO__server__DISABLE_SSH: "true"
+      FORGEJO__server__START_SSH_SERVER: "false"
+      FORGEJO__server__OFFLINE_MODE: "true"
+      # Git LFS: on, no per-file size limit (Unity assets can be several GB).
+      FORGEJO__server__LFS_START_SERVER: "true"
+      FORGEJO__lfs__PATH: /data/git/lfs
+      FORGEJO__server__LFS_MAX_FILE_SIZE: "0"
+      # Only accounts made by the admin; nothing visible without signing in;
+      # every repository private (purchased assets must not be published).
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__service__REQUIRE_SIGNIN_VIEW: "true"
+      FORGEJO__repository__FORCE_PRIVATE: "true"
+      FORGEJO__repository__DEFAULT_BRANCH: main
+      FORGEJO__mailer__ENABLED: "false"
+      FORGEJO__log__LEVEL: Info
+    volumes:
+      - forgejo-data:/data
+    ports:
+      # FORGEJO_BIND=127.0.0.1 keeps it to this machine (e.g. behind a
+      # reverse proxy or tunnel on the same host).
+      - "${FORGEJO_BIND:-0.0.0.0}:${FORGEJO_HTTP_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  init:
+    <<: *forgejo-image
+    depends_on:
+      forgejo:
+        condition: service_healthy
+    restart: "no"
+    user: "1000:1000"
+    entrypoint: ["/bin/sh", "-c", "tr -d '\\r' < /scripts/init.sh | /bin/sh -s"]
+    environment:
+      FORGEJO_ADMIN_USER: ${FORGEJO_ADMIN_USER:-vcc}
+      FORGEJO_ADMIN_EMAIL: ${FORGEJO_ADMIN_EMAIL:-vcc@forgejo.example.test}
+      FORGEJO_ADMIN_PASSWORD: ${FORGEJO_ADMIN_PASSWORD:-}
+      FORGEJO_TOKEN_NAME: ${FORGEJO_TOKEN_NAME:-vcc-git-sync}
+      FORGEJO_ROOT_URL: ${FORGEJO_ROOT_URL:?set FORGEJO_ROOT_URL in .env (README step 2)}
+    volumes:
+      - forgejo-data:/data
+      - ./scripts:/scripts:ro
+
+  backup:
+    <<: *forgejo-image
+    profiles: [tools]
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "tr -d '\\r' < /scripts/backup.sh | /bin/sh -s -- \"$$@\"", "backup"]
+    volumes:
+      - forgejo-data:/data
+      - ./scripts:/scripts:ro
+      - ${FORGEJO_BACKUP_DIR:-./backups}:/backups
+
+  restore:
+    <<: *forgejo-image
+    profiles: [tools]
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "tr -d '\\r' < /scripts/restore.sh | /bin/sh -s -- \"$$@\"", "restore"]
+    volumes:
+      - forgejo-data:/data
+      - ./scripts:/scripts:ro
+      - ${FORGEJO_BACKUP_DIR:-./backups}:/backups
+
+volumes:
+  forgejo-data:

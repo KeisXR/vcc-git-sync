@@ -1,0 +1,61 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! History and "go back to an earlier state" for a screen (DESIGN §22,
+//! 2026-12-02). The screen itself is not part of this app; these are the
+//! calls a screen makes, and every result is serializable.
+//!
+//! Listing and the preview read only. The restore runs only when the user
+//! asks for it, only for a project whose sync is on, never while Unity is
+//! open, and under the same engine lock as the sync worker.
+
+use std::path::Path;
+
+use super::{plain, row_busy, unity_open, AppService};
+use crate::engine::{HistoryReport, RestorePlan, RestoreReport};
+use crate::error::Result;
+
+impl AppService {
+    /// `main`'s history, newest first. `skip` is the `next_skip` of the
+    /// previous page (0 for the first). Reads only.
+    pub fn history(&self, project: &Path, skip: u32, limit: u32) -> Result<HistoryReport> {
+        self.engine_for(project)?.history(skip, limit)
+    }
+
+    /// What going back to `target` (a commit id from the history) would
+    /// change. `paths` empty is the whole project. Reads only.
+    pub fn restore_view(
+        &self,
+        project: &Path,
+        target: &str,
+        paths: &[String],
+    ) -> Result<RestorePlan> {
+        self.engine_for(project)?.restore_plan(target, paths)
+    }
+
+    /// Go back to `target` (or only `paths` of it), as `sync restore
+    /// --confirm` does: what this PC has is committed and sent first, then
+    /// the earlier state becomes a new commit that is sent like any other.
+    /// Refused while Unity is open. Waits for a running sync to finish.
+    pub fn restore_apply(
+        &self,
+        project: &Path,
+        target: &str,
+        paths: &[String],
+    ) -> Result<RestoreReport> {
+        let _busy = self.row_action.try_lock().map_err(|_| row_busy())?;
+        self.require_started(project)?;
+        if self.unity_open(project) {
+            return Err(unity_open());
+        }
+        let engine = self.engine_for(project)?;
+        let report = self
+            .wait_engine(|| engine.restore(target, paths, true))
+            .map_err(plain)?;
+        if report.report.phase == "synced" || report.report.pushed {
+            self.resume(project);
+        }
+        Ok(report)
+    }
+}
