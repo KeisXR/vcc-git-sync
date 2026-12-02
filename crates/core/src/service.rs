@@ -619,6 +619,11 @@ impl AppService {
                 "合言葉の形が違います。サーバーの setup.sh が表示した、英字と数字の合言葉（例: ABCDE-FGHJK）を入れてください。",
             )
         })?;
+        // The token can only be kept through a usable credential helper
+        // (the check `token_register_with` makes when storing). Check it
+        // before the passphrase is used, so that a refused helper leaves no
+        // token on the server and the passphrase still works.
+        self.credentials.check_helper()?;
         let client =
             ForgejoClient::new_allowing(&base, Secret::new(PAIR_ACCOUNT, passphrase), &allowed)?;
         let (token_name, secret) =
