@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [build-dependencies]
 tauri-build = { version = "~2.7.4", features = [] }

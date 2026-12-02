@@ -415,14 +415,18 @@ impl AppService {
 
     pub fn conflict_view(&self, project: &Path) -> Result<ConflictView> {
         self.require_started(project)?;
-        conflict::view(&self.engine_for(project)?)
+        // The worker checks a paused project too and holds the engine lock
+        // for a moment; wait for it instead of failing the screen.
+        let engine = self.engine_for(project)?;
+        self.wait_engine(|| conflict::view(&engine))
     }
 
     pub fn conflict_apply(&self, project: &Path, choices: &[Choice]) -> Result<EngineReport> {
         // Reject duplicates throughout preview + apply, including between engine locks.
         let _applying = self.applying.try_lock().map_err(|_| Error::Busy)?;
         self.require_started(project)?;
-        let report = conflict::apply(&self.engine_for(project)?, choices)?;
+        let engine = self.engine_for(project)?;
+        let report = self.wait_engine(|| conflict::apply(&engine, choices))?;
         if report.phase == "synced" || report.pushed {
             if let Ok(slot) = self.hub.lock() {
                 if let Some(handle) = slot.as_ref() {
