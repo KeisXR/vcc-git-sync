@@ -41,8 +41,8 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{Engine, EngineOptions, EngineReport};
 use crate::error::{Error, Result};
 use crate::forgejo::{
-    repo_name_ok, same_remote, suggest_repo_name, CreateOutcome, Protection, ServerApi, ServerRepo,
-    PROJECT_FILE,
+    repo_name_ok, same_remote, suggest_repo_name, CreateOutcome, Protection, RootUrlCheck,
+    RootUrlStatus, ServerApi, ServerRepo, PROJECT_FILE,
 };
 use crate::git_ops::{
     clone_repository_with_token, init_repository, install_lfs_local, InitialPushReport, Repo,
@@ -239,6 +239,10 @@ pub struct OnboardPlan {
     /// What the import writes into the folder, in plain words. Nothing else
     /// in the folder is deleted, moved, or rewritten.
     pub writes: Vec<String>,
+    /// Whether the server's configured `ROOT_URL` matches the URL this PC uses.
+    pub root_url_status: RootUrlStatus,
+    /// The server's configured `ROOT_URL`, when the server reported it.
+    pub server_root_url: Option<String>,
 }
 
 /// Work out the confirmation screen. Writes nothing to `project`.
@@ -366,10 +370,12 @@ pub fn prepare_for(
     let mut server_ok = false;
     let mut name_taken = None;
     let mut alternative_name = None;
+    let mut root_url = RootUrlCheck::unknown();
     match api.login() {
         Ok(login) => {
             owner = login;
             server_ok = true;
+            root_url = api.root_url_check();
             let created = journal.as_ref().and_then(|j| j.repo_id).is_some();
             if api.cannot_create() && !created {
                 stop_reasons.push(
@@ -466,6 +472,13 @@ pub fn prepare_for(
             lfs_bytes += size;
         }
     }
+    if let Some(msg) = root_url.mismatch_message() {
+        if lfs_files > 0 {
+            stop_reasons.push(msg);
+        } else {
+            warnings.push(msg);
+        }
+    }
     let blocking = integrity.blocking;
     let can_run = !blocking && stop_reasons.is_empty() && name_taken.is_none() && server_ok;
     Ok(OnboardPlan {
@@ -492,6 +505,8 @@ pub fn prepare_for(
         leftovers: journal.map(|j| j.leftovers()).unwrap_or_default(),
         in_place: real,
         writes: planned_writes(project, real),
+        root_url_status: root_url.status,
+        server_root_url: root_url.server_root_url,
     })
 }
 
@@ -1032,6 +1047,9 @@ pub fn onboard(request: &OnboardRequest, api: &dyn ServerApi) -> Result<OnboardR
             } else {
                 "取り込みが終わりました。サーバーに登録し、初回送信も完了しました。".to_string()
             };
+            if let Some(msg) = api.root_url_check().mismatch_message() {
+                report.warnings.push(msg);
+            }
         }
         Err(err) => {
             let text = err.to_string();
@@ -1628,6 +1646,9 @@ pub fn list_server_projects(api: &dyn ServerApi, local: &[LocalProject]) -> Resu
     let mut here = Vec::new();
     let mut skipped = 0;
     let mut warnings = Vec::new();
+    if let Some(msg) = api.root_url_check().mismatch_message() {
+        warnings.push(msg);
+    }
     for repo in api.list_repos()? {
         if !repo.owner.eq_ignore_ascii_case(&owner) {
             skipped += 1;

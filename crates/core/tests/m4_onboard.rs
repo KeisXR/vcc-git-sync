@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fake_forgejo::{bare_ref, bare_rev, FakeServer, OWNER};
 use vcc_git_sync::engine::{Engine, EngineOptions};
-use vcc_git_sync::forgejo::ServerApi;
+use vcc_git_sync::forgejo::{RootUrlCheck, RootUrlStatus, ServerApi};
 use vcc_git_sync::onboard::{
     abandon, clone_project, copy_for_onboarding, list_server_projects, onboard, prepare,
     read_journal, CloneRequest, FailPoint, LocalProject, OnboardRequest,
@@ -1661,5 +1661,72 @@ fn clone_protects_an_unprotected_main_or_warns() {
     assert!(
         failed.warnings[0].contains("main の保護をかけられませんでした"),
         "{failed:?}"
+    );
+}
+
+/// A `ROOT_URL` mismatch stops onboarding before writing anything when the
+/// project has LFS files (which would fail on upload), and warns without
+/// blocking when there are no LFS files.
+#[test]
+fn root_url_mismatch_stops_lfs_imports_and_warns_without_lfs() {
+    let tmp = Temp::new();
+    let server = FakeServer::new(&tmp.path().join("server"));
+    *server.root_url.lock().unwrap() = RootUrlCheck {
+        status: RootUrlStatus::Mismatch,
+        server_root_url: Some("http://192.168.1.20:3000/".to_string()),
+        client_url: Some("http://100.64.0.10:3000/".to_string()),
+    };
+
+    // With an LFS file (`Assets/Art/pic.png`): stopped in `prepare` and `onboard`.
+    let with_lfs = sandbox(tmp.path(), "with-lfs");
+    let plan = prepare(&with_lfs, Some("with-lfs"), &server).unwrap();
+    assert!(plan.lfs_files > 0);
+    assert!(!plan.can_run, "{plan:?}");
+    assert_eq!(plan.root_url_status, RootUrlStatus::Mismatch);
+    assert_eq!(
+        plan.server_root_url.as_deref(),
+        Some("http://192.168.1.20:3000/")
+    );
+    assert!(
+        plan.stop_reasons
+            .iter()
+            .any(|r| r.contains("http://192.168.1.20:3000/")
+                && r.contains("http://100.64.0.10:3000/")
+                && r.contains("FORGEJO_ROOT_URL")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.warnings.iter().any(|w| w.contains("FORGEJO_ROOT_URL")),
+        "mismatch must not appear in both stop_reasons and warnings: {plan:?}"
+    );
+    let report = onboard(&request(&with_lfs, "with-lfs"), &server).unwrap();
+    assert_eq!(report.status, "blocked", "{report:?}");
+    assert!(report.message.contains("FORGEJO_ROOT_URL"));
+    assert!(!with_lfs.join(".git").exists(), "nothing was written");
+    assert_eq!(server.creates.load(Ordering::Relaxed), 0);
+
+    // Without LFS files: warned under `warnings`, not blocked.
+    let no_lfs = sandbox(tmp.path(), "no-lfs");
+    fs::remove_file(no_lfs.join("Assets").join("Art").join("pic.png")).unwrap();
+    fs::remove_file(no_lfs.join("Assets").join("Art").join("pic.png.meta")).unwrap();
+    let plan = prepare(&no_lfs, Some("no-lfs"), &server).unwrap();
+    assert_eq!(plan.lfs_files, 0);
+    assert!(plan.can_run, "{plan:?}");
+    assert!(plan.stop_reasons.is_empty(), "{plan:?}");
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("FORGEJO_ROOT_URL") && w.contains("http://192.168.1.20:3000/")),
+        "{plan:?}"
+    );
+
+    // Server listing also carries the mismatch warning.
+    let listing = list_server_projects(&server, &[]).unwrap();
+    assert!(
+        listing
+            .warnings
+            .iter()
+            .any(|w| w.contains("FORGEJO_ROOT_URL") && w.contains("http://192.168.1.20:3000/")),
+        "{listing:?}"
     );
 }

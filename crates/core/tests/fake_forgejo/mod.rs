@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use vcc_git_sync::forgejo::{CreateOutcome, Protection, ServerApi, ServerRepo};
+use vcc_git_sync::forgejo::{CreateOutcome, Protection, RootUrlCheck, ServerApi, ServerRepo};
 use vcc_git_sync::pathsafe::file_url;
 use vcc_git_sync::{Error, Result};
 
@@ -53,6 +53,8 @@ pub struct FakeServer {
     pub fail_protect: AtomicBool,
     /// `create:<name>`, `protect:<name>:<main oid or empty>` in call order.
     pub events: Mutex<Vec<String>>,
+    /// Simulated `ROOT_URL` check result.
+    pub root_url: Mutex<RootUrlCheck>,
 }
 
 impl FakeServer {
@@ -69,6 +71,7 @@ impl FakeServer {
             protected: Mutex::new(Vec::new()),
             fail_protect: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
+            root_url: Mutex::new(RootUrlCheck::unknown()),
         }
     }
 
@@ -202,5 +205,9 @@ impl ServerApi for FakeServer {
             .unwrap()
             .iter()
             .any(|name| name == &repo.name))
+    }
+
+    fn root_url_check(&self) -> RootUrlCheck {
+        self.root_url.lock().unwrap().clone()
     }
 }

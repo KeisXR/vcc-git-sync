@@ -54,6 +54,30 @@ pub fn site_key(url: &str) -> Option<String> {
     })
 }
 
+/// Canonical `scheme://host[:port]/[prefix/]` for comparing a server's
+/// `ROOT_URL` with the URL this PC connects to. Scheme and host are lower case,
+/// the default port is dropped (like [`site_key`]), and the path prefix always
+/// starts and ends with `/`. `None` for invalid URLs, userinfo, query, or
+/// fragment.
+pub fn root_url_key(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.contains(['\r', '\n', '\0', ' ', '?', '#', '\\']) {
+        return None;
+    }
+    let site = site_key(trimmed)?;
+    let (_, rest) = trimmed.split_once("://")?;
+    let path = match rest.find('/') {
+        Some(index) => &rest[index..],
+        None => "/",
+    };
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        Some(format!("{site}/"))
+    } else {
+        Some(format!("{site}{path}/"))
+    }
+}
+
 struct Parts {
     scheme: &'static str,
     /// Lower case. An IPv6 address keeps its brackets.
@@ -312,5 +336,37 @@ mod tests {
         assert!(site_key("http://u:p@h/").is_none());
         assert!(site_key("http://h:notaport/").is_none());
         assert!(site_key("file:///x").is_none());
+    }
+
+    #[test]
+    fn root_url_keys_normalize_scheme_host_default_port_and_keep_subpath() {
+        assert_eq!(
+            root_url_key("HTTP://NAS:80").as_deref(),
+            Some("http://nas/")
+        );
+        assert_eq!(root_url_key("http://nas/").as_deref(), Some("http://nas/"));
+        assert_eq!(
+            root_url_key("https://Forgejo.Example.Test:443/forgejo").as_deref(),
+            Some("https://forgejo.example.test/forgejo/")
+        );
+        assert_eq!(
+            root_url_key("https://forgejo.example.test/forgejo/").as_deref(),
+            Some("https://forgejo.example.test/forgejo/")
+        );
+        assert_ne!(
+            root_url_key("http://192.168.1.20:3000/forgejo/"),
+            root_url_key("http://192.168.1.20:3000/")
+        );
+        assert_ne!(
+            root_url_key("http://192.168.1.20:3000/"),
+            root_url_key("https://192.168.1.20:3000/")
+        );
+        assert_ne!(
+            root_url_key("http://192.168.1.20:3000/"),
+            root_url_key("http://192.168.1.20:3001/")
+        );
+        assert!(root_url_key("http://u:p@nas/").is_none());
+        assert!(root_url_key("http://nas/?x=1").is_none());
+        assert!(root_url_key("http://nas/#frag").is_none());
     }
 }

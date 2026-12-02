@@ -822,6 +822,71 @@ test('the token state lists what the registration check found', async () => {
   assert.match(a.document.querySelector('#token-state').textContent, /権限があることを確かめました/);
 });
 
+test('the token state shows ROOT_URL match, mismatch, and unknown clearly', async () => {
+  const mismatchMsg = 'サーバーの設定では、このサーバーのアドレスは http://192.168.1.20:3000/ ですが、この PC は http://100.64.0.10:3000/ でつないでいます。このままでは、大きなファイル（画像や音声など）の送信が失敗します。サーバーの server/.env の FORGEJO_ROOT_URL を http://100.64.0.10:3000/ にして、docker compose up -d し直してください。';
+  const a = await app({
+    token_register: () => ({
+      server_url: 'http://100.64.0.10:3000/',
+      username: 'vcc',
+      registered: true,
+      transport: 'lan-http',
+      plain_http_allowed: false,
+      check: {
+        reachable: true,
+        token_valid: true,
+        can_create_repository: true,
+        root_url_status: 'mismatch',
+        server_root_url: 'http://192.168.1.20:3000/',
+        problems: [mismatchMsg],
+        notes: [],
+      },
+    }),
+  });
+  a.document.querySelector('#token-url').value = 'http://100.64.0.10:3000/';
+  a.document.querySelector('#token-user').value = 'vcc';
+  a.document.querySelector('#token-value').value = 'tok-0123456789';
+  await a.document.querySelector('#token-save').listeners.click();
+  const mismatchText = a.document.querySelector('#token-state').textContent;
+  assert.match(mismatchText, /要対応：サーバーの設定では、このサーバーのアドレスは http:\/\/192\.168\.1\.20:3000\//);
+  assert.match(mismatchText, /FORGEJO_ROOT_URL/);
+  assert.doesNotMatch(mismatchText, /アドレスの設定も合っています/);
+  assert.match(a.document.querySelector('#message').textContent, /直すところがあります/);
+
+  // Match adds the short confirmation.
+  a.context.renderToken({
+    registered: true,
+    check: {
+      reachable: true,
+      token_valid: true,
+      can_create_repository: true,
+      root_url_status: 'ok',
+      server_root_url: 'http://100.64.0.10:3000/',
+      problems: [],
+      notes: [],
+    },
+  });
+  const okText = a.document.querySelector('#token-state').textContent;
+  assert.match(okText, /権限があることを確かめました/);
+  assert.match(okText, /サーバーのアドレスの設定も合っています/);
+
+  // Unknown does not claim a match and notes it could not be verified.
+  a.context.renderToken({
+    registered: true,
+    check: {
+      reachable: true,
+      token_valid: true,
+      can_create_repository: true,
+      root_url_status: 'unknown',
+      server_root_url: null,
+      problems: [],
+      notes: ['サーバーのアドレスの設定（FORGEJO_ROOT_URL）は確かめられませんでした。'],
+    },
+  });
+  const unknownText = a.document.querySelector('#token-state').textContent;
+  assert.match(unknownText, /確かめられませんでした/);
+  assert.doesNotMatch(unknownText, /アドレスの設定も合っています/);
+});
+
 test('a project row caught busy at startup refreshes automatically once sync settles', async () => {
   const busyRow = {
     name: 'avatar', path: '/p', source_label: 'ALCOM', list_label: '同期オン（常駐アプリで自動同期）',

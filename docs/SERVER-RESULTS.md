@@ -213,6 +213,22 @@ Content-Type: application/json
 
 クライアントは転送を一切追わず（`redirects(0)`）、`GET /api/v1/repos/{owner}/{repo}` の 301／302／307／308 のうち `Location` が同じサーバー（同じ scheme・host・port とパス接頭辞）の別の `owner/repo` の API パスを指すときだけ「その名前は空き」とみなす。
 
+## `FORGEJO_ROOT_URL` の食い違い検知の確認（2026-12-02 追記）
+
+`server/compose.yaml` で、この PC の Docker に別の試験用のサーバーを立てて確かめた（`COMPOSE_PROJECT_NAME=vcc-git-sync-fj-rooturl-test`、`FORGEJO_HTTP_PORT=38383`、`FORGEJO_BIND=127.0.0.1`、Forgejo 15.0.12）。既存の本番のサーバーには接続せず、設定（`VCC_GIT_SYNC_CONFIG`）と ALCOM の一覧（`VCC_GIT_SYNC_VCC_ROOT`）は一時フォルダに向け、トークンは `--token-env` 経由で渡した（OS の資格情報ストアには書いていない）。試験の後は `docker compose down -v` で、このとき立てたものだけ片付けた。
+
+| サーバーの `FORGEJO_ROOT_URL` | 操作（`--server http://localhost:38383/`） | 結果 |
+|---|---|---|
+| `http://192.168.1.20:38383/`（わざと別アドレス） | `app plan`（LFS 1件あり、フル権限トークン、`GET /api/v1/user` 200 の `html_url`） | `止める理由:` に「サーバーの設定では、このサーバーのアドレスは `http://192.168.1.20:38383/` ですが、この PC は `http://localhost:38383/` でつないでいます。…`FORGEJO_ROOT_URL` を `http://localhost:38383/` にして…」が出て「このままでは始められません。」 |
+| 同上 | `app plan`（LFS 0件、フル権限トークン） | `確認してください（送信は止めません）:` に同じ文が出て「始められます（app start で実行）。」 |
+| 同上 | `app plan`（LFS 1件あり、`write:repository` のみ、`GET /api/v1/user` 403 の `url`） | `write:user` 不足に加えて、`FORGEJO_ROOT_URL` 食い違いも同じ文で `止める理由:` に出た |
+| 同上 | `app server-list`（フル権限トークン） | `注意:` に同じ食い違いの文が出た |
+| 同上 | `app start`（LFS 1件あり、フル権限トークン） | `状態: blocked`・終了コード 1 で停止。`.git` もサーバーのリポジトリも作られず、食い違いの文は1回だけ出力 |
+| `http://localhost:38383/` に直して `docker compose up -d` | `app plan`（LFS 1件あり、フル権限トークン） | 食い違いの文は出ず「始められます（app start で実行）。」 |
+| 同上 | `app plan`（LFS 1件あり、`write:repository` のみ） | `write:user` 不足だけが `止める理由:` に出て、食い違いの文は出ない |
+| 同上 | `app server-list`（フル権限トークン） | 食い違いの注意は出ない |
+| 同上 | `cargo test -p vcc-git-sync --test m4_forgejo`（フル権限・`write:repository` のみの両方で `check_access` の `root_url_status == Ok` を検証） | 合格（約17秒） |
+
 ## 未確認
 
 - **アプリの画面からの接続**: デスクトップアプリの画面そのものを操作して、トークンを登録し、この HTTP のサーバーと同期すること。画面の下の処理（`AppService::token_register_with`）は自動テストで、GCM が HTTP のサーバーに資格情報を渡すことは上の「Git Credential Manager と HTTP」で確かめたが、画面を通した一続きの操作はしていない。

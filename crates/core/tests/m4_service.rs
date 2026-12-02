@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fake_forgejo::{bare_rev, FakeServer};
 use vcc_git_sync::autosync::AutoSettings;
 use vcc_git_sync::engine::EngineOptions;
-use vcc_git_sync::forgejo::{CreateOutcome, Protection, ServerApi, ServerRepo};
+use vcc_git_sync::forgejo::{CreateOutcome, Protection, RootUrlStatus, ServerApi, ServerRepo};
 use vcc_git_sync::registry::{add_manual, list_registry, registry_options, RegistryOptions};
 use vcc_git_sync::sandbox::sandbox_copy;
 use vcc_git_sync::service::{ApiFactory, AppService, Tuner};
@@ -502,6 +502,19 @@ fn token_registration_checks_the_token_before_storing_it() {
                     problems: vec!["トークンが無効です（401）。".to_string()],
                     ..AccessReport::default()
                 },
+                "tok-root-mismatch-00" => AccessReport {
+                    reachable: true,
+                    token_valid: Some(true),
+                    can_create_repository: Some(true),
+                    can_write_repository: Some(true),
+                    root_url_status: RootUrlStatus::Mismatch,
+                    server_root_url: Some("http://100.64.0.10:3000/".to_string()),
+                    problems: vec![vcc_git_sync::forgejo::root_url_mismatch_message(
+                        "http://100.64.0.10:3000/",
+                        base,
+                    )],
+                    ..AccessReport::default()
+                },
                 _ => AccessReport {
                     reachable: true,
                     token_valid: Some(true),
@@ -537,6 +550,19 @@ fn token_registration_checks_the_token_before_storing_it() {
     assert!(check.problems[0].contains("user の読み書き"));
     let json = serde_json::to_string(&pc.token_state()).unwrap();
     assert!(!json.contains("tok-repo-only"));
+
+    // A ROOT_URL mismatch still saves the token and reports the mismatch cleanly.
+    let state = pc
+        .token_register("http://192.168.1.20:3000", "alice", "tok-root-mismatch-00")
+        .unwrap();
+    assert_eq!(state.server_url, "http://192.168.1.20:3000/");
+    let check = state.check.unwrap();
+    assert_eq!(check.root_url_status, RootUrlStatus::Mismatch);
+    assert_eq!(
+        check.server_root_url.as_deref(),
+        Some("http://100.64.0.10:3000/")
+    );
+    assert!(check.problems[0].contains("FORGEJO_ROOT_URL"));
 
     // A public http server is refused before the checker is even asked.
     let before = seen.lock().unwrap().len();
