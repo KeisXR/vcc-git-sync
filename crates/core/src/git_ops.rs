@@ -32,6 +32,31 @@ pub(crate) use history::{LoggedCommit, TreeEntry};
 const LOCK_REF: &str = "refs/vcc-git-sync/lock";
 const LOCK_FETCH_SPEC: &str = "+refs/vcc-git-sync/lock:refs/vcc-git-sync-remote/lock";
 const MAIN_FETCH_SPEC: &str = "+refs/heads/main:refs/remotes/origin/main";
+const LFS_POINTER_HEADER: &str = "version https://git-lfs.github.com/spec/v1";
+/// Candidate list for [`Repo::lfs_pointers_at_head`].
+const LFS_POINTER_GREP: [&str; 8] = [
+    "grep",
+    "--no-color",
+    "-l",
+    "-z",
+    "--text",
+    "-F",
+    LFS_POINTER_HEADER,
+    "HEAD",
+];
+
+#[derive(Default)]
+struct LfsPointers {
+    pointers: Vec<(String, PointerMeta)>,
+    unreadable: Vec<String>,
+}
+
+impl LfsPointers {
+    /// No pointer and nothing that looks like one.
+    fn none(&self) -> bool {
+        self.pointers.is_empty() && self.unreadable.is_empty()
+    }
+}
 const STALE_AFTER_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -396,10 +421,15 @@ pub fn clone_repository_with_token(
             "--origin",
             "origin",
             "--no-recurse-submodules",
-            "--",
-            url,
-            dest_arg,
+            "--config",
+            "core.autocrlf=false",
+            "--config",
+            "core.precomposeunicode=true",
         ]);
+        if cfg!(windows) {
+            cmd.args(["--config", "core.longpaths=true"]);
+        }
+        cmd.args(["--", url, dest_arg]);
         let output = cmd.output().map_err(|e| Error::io(parent, e))?;
         if output.status.success() {
             last = None;
@@ -417,11 +447,6 @@ pub fn clone_repository_with_token(
     }
     if let Some(err) = last {
         return Err(err);
-    }
-    local_config(dest, "core.autocrlf", "false")?;
-    local_config(dest, "core.precomposeunicode", "true")?;
-    if cfg!(windows) {
-        local_config(dest, "core.longpaths", "true")?;
     }
     install_lfs_local(dest)?;
     match token {
@@ -669,14 +694,23 @@ impl Repo {
         } else {
             Vec::new()
         };
-        for rel in fresh_manifests {
-            if let Some(bytes) = self.head_file_bytes(rel)? {
-                // Git leaves a just-added CRLF worktree in place when the
-                // clean filter already matches the index. Write the LF blob
-                // and refresh the index stat so status does not stay dirty.
-                let path = self.path.join(rel);
-                fs::write(&path, bytes).map_err(|err| Error::io(&path, err))?;
-                self.run_ok(&["add", "--", rel])?;
+        if !fresh_manifests.is_empty() {
+            let blobs = self.head_files_bytes(&fresh_manifests)?;
+            let mut refreshed = Vec::new();
+            for (rel, bytes) in fresh_manifests.into_iter().zip(blobs) {
+                if let Some(bytes) = bytes {
+                    // Git leaves a just-added CRLF worktree in place when the
+                    // clean filter already matches the index. Write the LF blob
+                    // and refresh the index stat so status does not stay dirty.
+                    let path = self.path.join(rel);
+                    fs::write(&path, bytes).map_err(|err| Error::io(&path, err))?;
+                    refreshed.push(rel);
+                }
+            }
+            if !refreshed.is_empty() {
+                let mut args = vec!["add", "--"];
+                args.extend(refreshed);
+                self.run_ok(&args)?;
             }
         }
         Ok(CommitReport {
@@ -697,31 +731,40 @@ impl Repo {
             "Packages/packages-lock.json",
             "Packages/vpm-manifest.json",
         ];
+        let existing: Vec<&'static str> = manifests
+            .into_iter()
+            .filter(|rel| self.path.join(rel).is_file())
+            .collect();
         let mut preserve = Vec::new();
         let mut fresh = Vec::new();
-        for rel in manifests {
-            let work = self.path.join(rel);
-            if !work.is_file() {
-                continue;
-            }
-            match self.head_file_bytes(rel)? {
-                Some(blob) => {
-                    let current = fs::read(&work).map_err(|err| Error::io(&work, err))?;
-                    if newline_equivalent(&current, &blob) {
-                        preserve.push(rel);
+        if !existing.is_empty() {
+            if self.try_rev_parse("HEAD")?.is_none() {
+                fresh.extend(existing);
+            } else {
+                let blobs = self.head_files_bytes(&existing)?;
+                for (rel, blob) in existing.into_iter().zip(blobs) {
+                    match blob {
+                        Some(blob) => {
+                            let work = self.path.join(rel);
+                            let current = fs::read(&work).map_err(|err| Error::io(&work, err))?;
+                            if newline_equivalent(&current, &blob) {
+                                preserve.push(rel);
+                            }
+                        }
+                        None => fresh.push(rel),
                     }
                 }
-                None => fresh.push(rel),
             }
         }
         if self.path.join(".gitattributes").is_file() {
             self.run_ok(&["add", "--", ".gitattributes"])?;
         }
         self.run_ok(&["add", "-A"])?;
-        for rel in preserve {
-            if self.path_in_head(rel)? {
-                self.run_ok(&["reset", "HEAD", "--", rel])?;
-            }
+        if !preserve.is_empty() {
+            // Every path in `preserve` was just read from HEAD above.
+            let mut args = vec!["reset", "HEAD", "--"];
+            args.extend(preserve);
+            self.run_ok(&args)?;
         }
         Ok(fresh)
     }
@@ -745,6 +788,32 @@ impl Repo {
             return Ok(None);
         }
         Ok(Some(out.stdout.into_bytes()))
+    }
+
+    fn head_files_bytes(&self, rels: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut stdin = String::new();
+        let mut indices = Vec::new();
+        for (idx, rel) in rels.iter().enumerate() {
+            if index_path_ok(rel) {
+                stdin.push_str("HEAD:");
+                stdin.push_str(rel);
+                stdin.push('\n');
+                indices.push(idx);
+            }
+        }
+        let mut out = vec![None; rels.len()];
+        if indices.is_empty() {
+            return Ok(out);
+        }
+        let raw = self.execute_raw(&["cat-file", "--batch"], Some(stdin.as_bytes()), &[], None)?;
+        if raw.status != 0 {
+            return Err(git_failure(GitOutput::from_raw(&self.secrets, raw)));
+        }
+        let parsed = parse_cat_file_batch_raw(&raw.stdout);
+        for (pos, idx) in indices.into_iter().enumerate() {
+            out[idx] = parsed.get(pos).cloned().flatten();
+        }
+        Ok(out)
     }
 
     fn prepare_packages(&self, track_packages_content: bool) -> Result<Vec<String>> {
@@ -785,7 +854,29 @@ impl Repo {
     pub fn acquire_lock(&self, remote_url: &str, id: &LockIdentity) -> Result<LockHandle> {
         self.ensure_origin(remote_url)?;
         check_identity(id)?;
-        match self.read_lock()? {
+        let current = self.read_lock()?;
+        self.acquire_lock_from_view(remote_url, id, current)
+    }
+
+    /// Acquire a lock when the caller has already verified `origin` and
+    /// observed the lock ref as absent. Still uses `--force-with-lease` CAS on
+    /// the empty expectation, so a concurrent race is rejected identically.
+    pub(crate) fn acquire_lock_expect_free(
+        &self,
+        remote_url: &str,
+        id: &LockIdentity,
+    ) -> Result<LockHandle> {
+        check_identity(id)?;
+        self.write_new_lock(remote_url, id, "")
+    }
+
+    fn acquire_lock_from_view(
+        &self,
+        remote_url: &str,
+        id: &LockIdentity,
+        current: Option<LockView>,
+    ) -> Result<LockHandle> {
+        match current {
             None => self.write_new_lock(remote_url, id, ""),
             Some(view) => match &view.body {
                 Some(body) if body.owner == id.owner => {
@@ -965,11 +1056,16 @@ impl Repo {
         self.require_clean("initial-push")?;
         self.require_commit("initial-push")?;
         self.ensure_origin(remote_url)?;
+        check_identity(id)?;
         // A push must not drop a lock this install already holds for editing.
         // A lock created only for this push is still released after success.
-        let already_held = self.lock_owned_by(&id.owner)?;
+        let current = self.read_lock()?;
+        let already_held = current
+            .as_ref()
+            .and_then(|view| view.body.as_ref())
+            .is_some_and(|body| body.owner == id.owner);
         // acquire heartbeats a lock this install already holds, so the oid changes.
-        let handle = self.acquire_lock(remote_url, id)?;
+        let handle = self.acquire_lock_from_view(remote_url, id, current)?;
         match self.push_main_non_force(&handle.oid) {
             Ok(pushed) => {
                 let lock_oid = self.owned_lock_oid(&id.owner)?;
@@ -1168,6 +1264,17 @@ impl Repo {
     /// `size` line from the Git blob, a sha256 match with that blob's oid, and
     /// a clean status on those paths. Rounded `git lfs ls-files -s` text is not used.
     pub fn lfs_restore_status(&self) -> Result<LfsRestoreReport> {
+        let mut porcelain = None;
+        self.lfs_restore_status_cached(&mut porcelain)
+    }
+
+    /// Run LFS restore verification, populating `porcelain_cache` lazily after
+    /// `git lfs fsck` so callers can reuse one `git status --porcelain=v1 --untracked-files=all`
+    /// without invoking the LFS clean filter before `fsck` checks `.git/lfs/objects`.
+    pub(crate) fn lfs_restore_status_cached(
+        &self,
+        porcelain_cache: &mut Option<String>,
+    ) -> Result<LfsRestoreReport> {
         if self.try_rev_parse("HEAD")?.is_none() {
             return Ok(LfsRestoreReport {
                 complete: true,
@@ -1187,15 +1294,14 @@ impl Repo {
             });
         }
         let need_attr = self.attributes_need_lfs()?;
-        let listed = self.run(&["lfs", "ls-files", "-l"])?;
-        if listed.status != 0 {
-            if lfs_command_missing(&listed) {
-                return Ok(lfs_without_binary(need_attr));
-            }
-            return Err(git_failure(listed));
+        if !self.git_lfs_available()? {
+            return Ok(lfs_without_binary(need_attr));
         }
-        let files = parse_lfs_ls_files(&listed.stdout);
-        if files.is_empty() {
+        let LfsPointers {
+            pointers,
+            unreadable: unreadable_at_head,
+        } = self.lfs_pointers_at_head()?;
+        if pointers.is_empty() && unreadable_at_head.is_empty() {
             return Ok(LfsRestoreReport {
                 complete: true,
                 applicable: false,
@@ -1214,41 +1320,32 @@ impl Repo {
             });
         }
         let fsck = self.run(&["lfs", "fsck"])?;
+        if fsck.status != 0 && lfs_command_missing(&fsck) {
+            return Ok(lfs_without_binary(need_attr));
+        }
         let fsck_ok = fsck.status == 0;
         let fsck_detail = summarize_for_error(fsck.combined().trim());
-        let pointers = self.pointers_at_head(&files)?;
         let mut pointer_files = Vec::new();
         let mut missing_files = Vec::new();
-        let mut unreadable_pointers = Vec::new();
+        let mut unreadable_pointers = unreadable_at_head;
         let mut size_mismatches = Vec::new();
         let mut oid_mismatches = Vec::new();
-        for file in &files {
-            let Some(pointer) = pointers.get(&file.path).and_then(|item| item.as_ref()) else {
-                unreadable_pointers.push(file.path.clone());
-                continue;
-            };
-            if file.oid.len() == 64 && !file.oid.eq_ignore_ascii_case(&pointer.oid) {
-                oid_mismatches.push(LfsOidMismatch {
-                    path: file.path.clone(),
-                    expected: pointer.oid.clone(),
-                    actual: file.oid.to_ascii_lowercase(),
-                });
-            }
-            let path = self.path.join(&file.path);
+        for (rel, pointer) in &pointers {
+            let path = self.path.join(rel);
             let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_file() => meta,
                 _ => {
-                    missing_files.push(file.path.clone());
+                    missing_files.push(rel.clone());
                     continue;
                 }
             };
             if file_is_lfs_pointer(&path) {
-                pointer_files.push(file.path.clone());
+                pointer_files.push(rel.clone());
             }
             let actual = meta.len();
             if actual != pointer.size {
                 size_mismatches.push(LfsSizeMismatch {
-                    path: file.path.clone(),
+                    path: rel.clone(),
                     expected: pointer.size,
                     actual,
                 });
@@ -1256,16 +1353,22 @@ impl Repo {
             match sha256_file(&path) {
                 Ok(hash) if hash.eq_ignore_ascii_case(&pointer.oid) => {}
                 Ok(hash) => oid_mismatches.push(LfsOidMismatch {
-                    path: file.path.clone(),
+                    path: rel.clone(),
                     expected: pointer.oid.clone(),
                     actual: hash,
                 }),
-                Err(_) => unreadable_pointers.push(file.path.clone()),
+                Err(_) => unreadable_pointers.push(rel.clone()),
             }
         }
-        let porcelain = self.run_ok(&["status", "--porcelain=v1"])?;
-        let lfs_paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
-        let dirty_paths = porcelain_lfs_paths(&porcelain.stdout, &lfs_paths);
+        let porcelain = match porcelain_cache {
+            Some(text) => text.as_str(),
+            None => {
+                *porcelain_cache = Some(self.status_porcelain_all()?);
+                porcelain_cache.as_deref().unwrap_or("")
+            }
+        };
+        let lfs_paths: Vec<&str> = pointers.iter().map(|(rel, _)| rel.as_str()).collect();
+        let dirty_paths = porcelain_lfs_paths(porcelain, &lfs_paths);
         let complete = fsck_ok
             && pointer_files.is_empty()
             && missing_files.is_empty()
@@ -1299,30 +1402,51 @@ impl Repo {
             size_mismatches,
             oid_mismatches,
             dirty_paths,
-            checked: files.len(),
+            checked: pointers.len(),
             size_check_only: false,
             detail,
         })
     }
 
-    fn pointers_at_head(
-        &self,
-        files: &[LfsListed],
-    ) -> Result<std::collections::HashMap<String, Option<PointerMeta>>> {
+    /// Find all Git LFS v1 pointer blobs in `HEAD` using native `git grep` +
+    /// `git cat-file --batch`, avoiding the `git-lfs` Go process when scanning.
+    /// LFS pointer blobs in `HEAD`, and paths that look like pointers but
+    /// could not be read as one (they keep a restore from counting as done).
+    ///
+    /// `--text` and `--no-color` matter: `-I` follows the `binary` / `-diff`
+    /// attributes and `diff.<driver>.binary`, so it skips pointers of paths
+    /// marked that way, and a user's `color.ui=always` would wrap every
+    /// record in escape codes. What `git grep` finds is only a candidate
+    /// list; the blob itself decides.
+    fn lfs_pointers_at_head(&self) -> Result<LfsPointers> {
+        let grep = self.run(&LFS_POINTER_GREP)?;
+        if grep.status == 1 {
+            return Ok(LfsPointers::default());
+        }
+        if grep.status != 0 {
+            return Err(git_failure(grep));
+        }
+        let mut found = LfsPointers::default();
         let mut specs = Vec::new();
         let mut requested = Vec::new();
-        let mut out = std::collections::HashMap::new();
-        for file in files {
-            let spec = format!("HEAD:{}", file.path);
-            if !head_path_ok(&spec) {
-                out.insert(file.path.clone(), None);
+        for record in grep.stdout.split_terminator('\0') {
+            let Some(path) = record.strip_prefix("HEAD:") else {
+                // Not the shape this command prints: do not guess.
+                return Err(Error::message(
+                    "git grep printed an unexpected record while listing LFS pointers",
+                ));
+            };
+            let path = git_lfs_path(path);
+            let spec = format!("HEAD:{path}");
+            if !head_path_ok(&spec) || path.contains('\n') {
+                found.unreadable.push(path);
                 continue;
             }
             specs.push(spec);
-            requested.push(file.path.clone());
+            requested.push(path);
         }
         if specs.is_empty() {
-            return Ok(out);
+            return Ok(found);
         }
         let mut stdin = String::new();
         for spec in &specs {
@@ -1333,11 +1457,38 @@ impl Repo {
         if raw.status != 0 {
             return Err(git_failure(GitOutput::from_raw(&self.secrets, raw)));
         }
-        let parsed = parse_cat_file_batch(&raw.stdout);
+        let blobs = parse_cat_file_batch_raw(&raw.stdout);
         for (index, path) in requested.into_iter().enumerate() {
-            out.insert(path, parsed.get(index).cloned().flatten());
+            match blobs.get(index) {
+                Some(Some(content)) => {
+                    // A file that only mentions the header (a document, this
+                    // source file) is not a pointer.
+                    if content.len() > 1024 || !content.starts_with(LFS_POINTER_HEADER.as_bytes()) {
+                        continue;
+                    }
+                    match parse_pointer_meta(&String::from_utf8_lossy(content)) {
+                        Some(meta) => found.pointers.push((path, meta)),
+                        None => found.unreadable.push(path),
+                    }
+                }
+                _ => found.unreadable.push(path),
+            }
         }
-        Ok(out)
+        Ok(found)
+    }
+
+    fn git_lfs_available(&self) -> Result<bool> {
+        if git_lfs_on_path() {
+            return Ok(true);
+        }
+        let out = self.run(&["lfs", "version"])?;
+        if out.status == 0 {
+            return Ok(true);
+        }
+        if lfs_command_missing(&out) {
+            return Ok(false);
+        }
+        Err(git_failure(out))
     }
 
     pub(crate) fn lock_owned_by(&self, owner: &str) -> Result<bool> {
@@ -1528,6 +1679,13 @@ impl Repo {
     }
 
     fn empty_tree(&self) -> Result<String> {
+        const SHA1_EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let config_path = self.git_dir().join("config");
+        if let Ok(config) = fs::read_to_string(&config_path) {
+            if !config.to_ascii_lowercase().contains("sha256") {
+                return Ok(SHA1_EMPTY_TREE.to_string());
+            }
+        }
         let out = self.run_ok(&["hash-object", "-t", "tree", "--stdin"])?;
         let oid = normalize_oid(&out.stdout);
         if is_oid(&oid) {
@@ -1598,15 +1756,7 @@ impl Repo {
     }
 
     pub(crate) fn lfs_push_if_needed(&self) -> Result<()> {
-        let out = self.run(&["lfs", "ls-files"])?;
-        if out.status == 0 {
-            if out.stdout.trim().is_empty() {
-                return Ok(());
-            }
-            self.run_ok(&["lfs", "push", "origin", "main"])?;
-            return Ok(());
-        }
-        if lfs_command_missing(&out) {
+        if !self.git_lfs_available()? {
             if self.attributes_need_lfs()? {
                 return Err(Error::message(
                     "git-lfs is not available, and .gitattributes requests the lfs filter; main was not pushed",
@@ -1614,7 +1764,11 @@ impl Repo {
             }
             return Ok(());
         }
-        Err(git_failure(out))
+        if self.try_rev_parse("HEAD")?.is_none() || self.lfs_pointers_at_head()?.none() {
+            return Ok(());
+        }
+        self.run_ok(&["lfs", "push", "origin", "main"])?;
+        Ok(())
     }
 
     fn attributes_need_lfs(&self) -> Result<bool> {
@@ -1633,16 +1787,76 @@ impl Repo {
         if !self.attributes_need_lfs()? {
             return Ok(false);
         }
-        let out = self.run(&["lfs", "ls-files"])?;
-        Ok(out.status != 0 && lfs_command_missing(&out))
+        Ok(!self.git_lfs_available()?)
     }
 
     pub(crate) fn fetch_main(&self) -> Result<bool> {
         if self.ls_remote("refs/heads/main")?.is_none() {
             return Ok(false);
         }
-        self.run_ok(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC])?;
+        self.fetch_main_known()?;
         Ok(true)
+    }
+
+    /// Fetch `origin/main` when the caller already knows `refs/heads/main`
+    /// exists on `origin` (for example right after `ls-remote` or `push`).
+    pub(crate) fn fetch_main_known(&self) -> Result<()> {
+        self.run_ok(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC])?;
+        Ok(())
+    }
+
+    /// Read `remote.origin.url` directly from `.git/config` when unambiguous
+    /// (single `[remote "origin"]`, no `include`/`includeIf`/`url` rewrites,
+    /// plain unquoted value). Returns `None` otherwise so callers fall back to
+    /// `git remote get-url origin`.
+    fn fast_origin_url(&self) -> Option<String> {
+        let text = fs::read_to_string(self.git_dir().join("config")).ok()?;
+        let mut in_origin = false;
+        let mut saw_origin_section = false;
+        let mut url: Option<String> = None;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let inner = line[1..line.len() - 1].trim();
+                let lower = inner.to_ascii_lowercase();
+                if lower == "include"
+                    || lower.starts_with("include ")
+                    || lower.starts_with("includeif ")
+                    || lower.starts_with("url ")
+                {
+                    return None;
+                }
+                if inner == "remote \"origin\"" {
+                    if saw_origin_section {
+                        return None;
+                    }
+                    saw_origin_section = true;
+                    in_origin = true;
+                } else {
+                    in_origin = false;
+                }
+                continue;
+            }
+            if !in_origin {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    if url.is_some() {
+                        return None;
+                    }
+                    let val = value.trim();
+                    if val.is_empty() || val.contains(['"', '\\', '#', ';']) {
+                        return None;
+                    }
+                    url = Some(val.to_string());
+                }
+            }
+        }
+        url
     }
 
     pub(crate) fn ensure_origin(&self, remote_url: &str) -> Result<()> {
@@ -1652,6 +1866,11 @@ impl Repo {
                 return Err(Error::safety(
                     "refusing a remote URL that contains the token",
                 ));
+            }
+        }
+        if let Some(got) = self.fast_origin_url() {
+            if remotes_match(&got, remote_url) {
+                return Ok(());
             }
         }
         let current = self.run(&["remote", "get-url", "origin"])?;
@@ -1718,7 +1937,13 @@ impl Repo {
         self.porcelain_has_real_change(&out.stdout)
     }
 
-    fn porcelain_has_real_change(&self, text: &str) -> Result<bool> {
+    pub(crate) fn status_porcelain_all(&self) -> Result<String> {
+        Ok(self
+            .run_ok(&["status", "--porcelain=v1", "--untracked-files=all"])?
+            .stdout)
+    }
+
+    pub(crate) fn porcelain_has_real_change(&self, text: &str) -> Result<bool> {
         Ok(!self.without_newline_only_manifests(text)?.trim().is_empty())
     }
 
@@ -1756,7 +1981,25 @@ impl Repo {
         Ok(out.stdout.lines().any(|line| line.starts_with("120000 ")))
     }
 
+    fn uses_files_ref_backend(&self) -> bool {
+        let git = self.git_dir();
+        git.join("HEAD").is_file() && !git.join("reftable").exists()
+    }
+
     pub(crate) fn head_branch(&self) -> Result<Option<String>> {
+        if self.uses_files_ref_backend() {
+            if let Ok(text) = fs::read_to_string(self.git_dir().join("HEAD")) {
+                let line = text.trim();
+                if let Some(target) = line.strip_prefix("ref:") {
+                    let name = target.trim();
+                    if !name.is_empty() {
+                        return Ok(Some(name.to_string()));
+                    }
+                } else if is_oid(line) {
+                    return Ok(None);
+                }
+            }
+        }
         let out = self.run(&["symbolic-ref", "--quiet", "HEAD"])?;
         if out.status != 0 {
             return Ok(None);
@@ -1780,6 +2023,14 @@ impl Repo {
     }
 
     pub(crate) fn counts(&self) -> Result<(u32, u32)> {
+        if let (Some(origin), Some(head)) = (
+            self.try_rev_parse("refs/remotes/origin/main")?,
+            self.try_rev_parse("HEAD")?,
+        ) {
+            if origin == head {
+                return Ok((0, 0));
+            }
+        }
         let out = self.run_ok(&["rev-list", "--left-right", "--count", "origin/main...HEAD"])?;
         let mut parts = out.stdout.split_whitespace();
         let behind = parts.next().unwrap_or("0").parse().unwrap_or(0);
@@ -1792,7 +2043,84 @@ impl Repo {
             .ok_or_else(|| Error::message(format!("missing revision {name}")))
     }
 
+    /// Resolve a plain local ref (`HEAD`, `origin/main`, or `refs/...`) from
+    /// `.git/HEAD`, loose refs, and `.git/packed-refs` in the `files` backend.
+    /// Returns `None` whenever anything unusual is encountered so the caller
+    /// falls back to `git rev-parse --verify --quiet`.
+    fn resolve_local_ref_fast(&self, name: &str) -> Option<Option<String>> {
+        if !self.uses_files_ref_backend() {
+            return None;
+        }
+        let git = self.git_dir();
+        let target: String = if name == "HEAD" {
+            let text = fs::read_to_string(git.join("HEAD")).ok()?;
+            let line = text.trim();
+            if is_oid(line) {
+                return Some(Some(normalize_oid(line)));
+            }
+            let sym = line.strip_prefix("ref:")?.trim();
+            if sym.is_empty() {
+                return None;
+            }
+            sym.to_string()
+        } else if name == "origin/main" {
+            "refs/remotes/origin/main".to_string()
+        } else if name.starts_with("refs/") {
+            name.to_string()
+        } else {
+            return None;
+        };
+        if !target.starts_with("refs/")
+            || target.contains("..")
+            || target.contains(['\\', '\0', '^', '~', ':', '@'])
+            || target.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        let mut loose = git.clone();
+        for part in target.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
+            }
+            loose.push(part);
+        }
+        match fs::read_to_string(&loose) {
+            Ok(text) => {
+                let line = text.trim();
+                if is_oid(line) {
+                    return Some(Some(normalize_oid(line)));
+                }
+                // Symbolic loose ref or unexpected content: defer to git.
+                return None;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let packed = git.join("packed-refs");
+        match fs::read_to_string(&packed) {
+            Ok(text) => {
+                for line in text.lines() {
+                    if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                        continue;
+                    }
+                    let Some((oid, refname)) = line.split_once(' ') else {
+                        continue;
+                    };
+                    if refname.trim() == target && is_oid(oid) {
+                        return Some(Some(normalize_oid(oid)));
+                    }
+                }
+                Some(None)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
+    }
+
     pub(crate) fn try_rev_parse(&self, name: &str) -> Result<Option<String>> {
+        if let Some(resolved) = self.resolve_local_ref_fast(name) {
+            return Ok(resolved);
+        }
         let out = self.run(&["rev-parse", "--verify", "--quiet", name])?;
         if out.status != 0 {
             return Ok(None);
@@ -1949,12 +2277,24 @@ impl Repo {
         if self.ls_remote("refs/heads/main")?.is_none() {
             return Ok(false);
         }
-        self.run_interruptible(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC], &[], abort)?;
+        self.fetch_main_known_interruptible(abort)?;
         Ok(true)
     }
 
-    pub(crate) fn lfs_fetch_interruptible(&self, abort: &mut dyn FnMut() -> bool) -> Result<()> {
-        if !self.lfs_objects_present()? {
+    pub(crate) fn fetch_main_known_interruptible(
+        &self,
+        abort: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        self.run_interruptible(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC], &[], abort)?;
+        Ok(())
+    }
+
+    pub(crate) fn lfs_fetch_interruptible_if(
+        &self,
+        has_lfs: bool,
+        abort: &mut dyn FnMut() -> bool,
+    ) -> Result<()> {
+        if !has_lfs {
             return Ok(());
         }
         self.run_interruptible(&["lfs", "fetch", "origin", "main"], &[], abort)?;
@@ -1962,19 +2302,23 @@ impl Repo {
     }
 
     pub(crate) fn lfs_checkout(&self) -> Result<()> {
-        if !self.lfs_objects_present()? {
+        self.lfs_checkout_if(self.lfs_objects_present()?)
+    }
+
+    pub(crate) fn lfs_checkout_if(&self, has_lfs: bool) -> Result<()> {
+        if !has_lfs {
             return Ok(());
         }
         self.run_ok(&["lfs", "checkout"])?;
         Ok(())
     }
 
-    pub(crate) fn lfs_push_ref(&self, dest: &str) -> Result<()> {
+    pub(crate) fn lfs_push_ref(&self, dest: &str) -> Result<bool> {
         if !self.lfs_objects_present()? {
-            return Ok(());
+            return Ok(false);
         }
         self.run_ok(&["lfs", "push", "origin", dest])?;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn diff_name_status(&self, left: &str, right: &str) -> Result<String> {
@@ -2061,78 +2405,44 @@ impl Repo {
         }))
     }
 
-    /// Blob size, and the LFS `size` line when the blob is a pointer.
-    /// A blob larger than 1024 bytes is not treated as a pointer.
-    pub(crate) fn blob_size_and_lfs(&self, oid: &str) -> Result<(u64, bool)> {
-        let out = self.run_ok(&["cat-file", "-s", oid])?;
-        let size: u64 = out.stdout.trim().parse().map_err(|_| {
-            Error::message(format!(
-                "cat-file -s のサイズを読めない: {}",
-                out.stdout.trim()
-            ))
-        })?;
-        if size > 1024 {
-            return Ok((size, false));
+    /// Batch version of [`Self::blob_size_and_lfs`]: returns `(size, is_lfs)`
+    /// for each blob oid using one `git cat-file --batch` call.
+    pub(crate) fn blobs_size_and_lfs(
+        &self,
+        oids: &[String],
+    ) -> Result<std::collections::HashMap<String, (u64, bool)>> {
+        let mut out = std::collections::HashMap::new();
+        if oids.is_empty() {
+            return Ok(out);
         }
-        let blob = self.run_ok(&["cat-file", "blob", oid])?;
-        if let Some(meta) = parse_pointer_meta(&blob.stdout) {
-            return Ok((meta.size, true));
+        let mut stdin = String::new();
+        for oid in oids {
+            stdin.push_str(oid);
+            stdin.push('\n');
         }
-        Ok((size, false))
+        let raw = self.execute_raw(&["cat-file", "--batch"], Some(stdin.as_bytes()), &[], None)?;
+        if raw.status != 0 {
+            return Err(git_failure(GitOutput::from_raw(&self.secrets, raw)));
+        }
+        let parsed = parse_cat_file_batch_raw(&raw.stdout);
+        for (index, oid) in oids.iter().enumerate() {
+            if let Some(Some(bytes)) = parsed.get(index) {
+                let size = bytes.len() as u64;
+                if size <= 1024 {
+                    if let Some(meta) = parse_pointer_meta(&String::from_utf8_lossy(bytes)) {
+                        out.insert(oid.clone(), (meta.size, true));
+                        continue;
+                    }
+                }
+                out.insert(oid.clone(), (size, false));
+            }
+        }
+        Ok(out)
     }
 
     /// Build a tree from `base` plus index edits. The real index and worktree stay as they are.
     pub(crate) fn write_mixed_tree(&self, base: &str, edits: &[IndexEdit]) -> Result<String> {
-        let dir = self.git_dir().join("vcc-git-sync");
-        fs::create_dir_all(&dir).map_err(|err| Error::io(&dir, err))?;
-        // Absolute: git runs in the project folder, so a relative path
-        // (from a relative `--repo`) would be resolved twice.
-        let index =
-            std::path::absolute(dir.join("mix.index")).map_err(|err| Error::io(&dir, err))?;
-        if index.exists() {
-            fs::remove_file(&index).map_err(|err| Error::io(&index, err))?;
-        }
-        let index_text = index
-            .to_str()
-            .ok_or_else(|| Error::message("index path is not utf-8"))?
-            .to_string();
-        let env = [("GIT_INDEX_FILE", index_text.as_str())];
-        let result = (|| {
-            self.run_with_env(&["read-tree", base], &env)?;
-            for edit in edits {
-                match edit {
-                    IndexEdit::Put { mode, oid, path } => {
-                        self.run_with_env(
-                            &[
-                                "update-index",
-                                "--add",
-                                "--cacheinfo",
-                                mode.as_str(),
-                                oid.as_str(),
-                                path.as_str(),
-                            ],
-                            &env,
-                        )?;
-                    }
-                    IndexEdit::Remove { path } => {
-                        self.run_with_env(
-                            &["update-index", "--force-remove", "--", path.as_str()],
-                            &env,
-                        )?;
-                    }
-                }
-            }
-            let out = self.run_with_env(&["write-tree"], &env)?;
-            let oid = normalize_oid(&out.stdout);
-            if !is_oid(&oid) {
-                return Err(Error::message(format!(
-                    "write-tree did not return an oid: {oid}"
-                )));
-            }
-            Ok(oid)
-        })();
-        let _ = fs::remove_file(&index);
-        result
+        self.write_tree_with(base, edits)
     }
 
     /// Parents are `origin/main` then HEAD. Fast-forward local main to the new commit.
@@ -2204,15 +2514,14 @@ impl Repo {
         Ok(oid)
     }
 
-    fn lfs_objects_present(&self) -> Result<bool> {
-        let out = self.run(&["lfs", "ls-files"])?;
-        if out.status != 0 {
-            if lfs_command_missing(&out) {
-                return Ok(false);
-            }
-            return Err(git_failure(out));
+    pub(crate) fn lfs_objects_present(&self) -> Result<bool> {
+        if self.try_rev_parse("HEAD")?.is_none() {
+            return Ok(false);
         }
-        Ok(!out.stdout.trim().is_empty())
+        if self.lfs_pointers_at_head()?.none() {
+            return Ok(false);
+        }
+        self.git_lfs_available()
     }
 
     /// `git` with this repository's environment and `-c` settings, before
@@ -2397,8 +2706,19 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["status", "--porcelain=v1"] => true,
         ["status", "--porcelain=v1", "--untracked-files=all"] => true,
         ["add", "--", ".gitattributes"] => true,
-        ["add", "--", path] if manifest_json_rel(path) => true,
-        ["reset", "HEAD", "--", path] if index_path_ok(path) && manifest_json_rel(path) => true,
+        ["add", "--", rest @ ..]
+            if !rest.is_empty() && rest.iter().all(|path| manifest_json_rel(path)) =>
+        {
+            true
+        }
+        ["reset", "HEAD", "--", rest @ ..]
+            if !rest.is_empty()
+                && rest
+                    .iter()
+                    .all(|path| index_path_ok(path) && manifest_json_rel(path)) =>
+        {
+            true
+        }
         ["cat-file", "-e", spec] if head_path_ok(spec) => true,
         ["symbolic-ref", "--quiet", "HEAD"] => true,
         ["rev-parse", "--verify", "--quiet", name] => revision_ok(name),
@@ -2452,8 +2772,10 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["lfs", "ls-files"] => true,
         ["lfs", "ls-files", "-l"] => true,
         ["lfs", "ls-files", "-l", "-s"] | ["lfs", "ls-files", "-s", "-l"] => true,
+        ["lfs", "version"] => true,
         ["lfs", "fsck"] => true,
         ["lfs", "push", "origin", dest] if *dest == "main" || conflict_name_ok(dest) => true,
+        grep if grep == LFS_POINTER_GREP => true,
         ["cat-file", "--batch"] => true,
         ["cat-file", "blob", spec] => head_path_ok(spec) || is_oid(spec),
         ["rm", "-r", "--cached", "-f", "--ignore-unmatch", "--", path] => {
@@ -2819,11 +3141,41 @@ fn auth_expired(stderr: &str) -> bool {
         || stderr.contains("Authentication failed for")
 }
 
+fn git_lfs_on_path() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let names: &[&str] = if cfg!(windows) {
+        &["git-lfs.exe", "git-lfs.cmd", "git-lfs.bat"]
+    } else {
+        &["git-lfs"]
+    };
+    for dir in std::env::split_paths(&path) {
+        for name in names {
+            let candidate = dir.join(name);
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if meta.is_file() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if meta.permissions().mode() & 0o111 == 0 {
+                            continue;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn lfs_text_missing(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     text.contains("is not a git command") || text.contains("'lfs' was not found")
 }
 
+#[cfg(test)]
 struct LfsListed {
     oid: String,
     /// Human-readable size from `git lfs ls-files -s`, when present.
@@ -2839,6 +3191,7 @@ struct PointerMeta {
     size: u64,
 }
 
+#[cfg(test)]
 fn parse_lfs_ls_files(stdout: &str) -> Vec<LfsListed> {
     let mut out = Vec::new();
     for line in stdout.lines() {
@@ -2850,6 +3203,7 @@ fn parse_lfs_ls_files(stdout: &str) -> Vec<LfsListed> {
     out
 }
 
+#[cfg(test)]
 fn parse_lfs_ls_line(line: &str) -> Option<LfsListed> {
     let line = line.trim();
     if line.is_empty() {
@@ -2885,6 +3239,7 @@ fn git_lfs_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+#[cfg(test)]
 fn split_token(text: &str) -> Option<(&str, &str)> {
     let text = text.trim_start();
     if text.is_empty() {
@@ -2897,6 +3252,7 @@ fn split_token(text: &str) -> Option<(&str, &str)> {
 
 /// `git lfs ls-files -s` prints `oid * path (16 B)` or `oid * path (20 KB)`.
 /// The parenthesized value is rounded. Restore checks read the pointer `size` line instead.
+#[cfg(test)]
 fn split_lfs_size_suffix(text: &str) -> (String, Option<u64>) {
     let text = text.trim();
     let Some(open) = text.rfind(" (") else {
@@ -2909,6 +3265,7 @@ fn split_lfs_size_suffix(text: &str) -> (String, Option<u64>) {
     (text[..open].to_string(), size)
 }
 
+#[cfg(test)]
 fn parse_human_size(text: &str) -> Option<u64> {
     let mut parts = text.split_whitespace();
     let number = parts.next()?;
@@ -2936,7 +3293,7 @@ fn parse_human_size(text: &str) -> Option<u64> {
 }
 
 fn parse_pointer_meta(text: &str) -> Option<PointerMeta> {
-    if !text.starts_with("version https://git-lfs.github.com/spec/v1") {
+    if text.len() > 1024 || !text.starts_with(LFS_POINTER_HEADER) {
         return None;
     }
     let mut oid = None;
@@ -2963,8 +3320,8 @@ fn parse_pointer_size(text: &str) -> Option<u64> {
     parse_pointer_meta(text).map(|meta| meta.size)
 }
 
-/// `git cat-file --batch` records, in request order. `None` is missing or not a pointer.
-fn parse_cat_file_batch(stdout: &[u8]) -> Vec<Option<PointerMeta>> {
+/// `git cat-file --batch` raw blob bytes, in request order. `None` is missing or unreadable.
+fn parse_cat_file_batch_raw(stdout: &[u8]) -> Vec<Option<Vec<u8>>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < stdout.len() {
@@ -2989,15 +3346,23 @@ fn parse_cat_file_batch(stdout: &[u8]) -> Vec<Option<PointerMeta>> {
             out.push(None);
             break;
         }
-        let content = &stdout[i..i + size];
+        let content = stdout[i..i + size].to_vec();
         i += size;
         if i < stdout.len() && stdout[i] == b'\n' {
             i += 1;
         }
-        let text = String::from_utf8_lossy(content);
-        out.push(parse_pointer_meta(&text));
+        out.push(Some(content));
     }
     out
+}
+
+/// `git cat-file --batch` records, in request order. `None` is missing or not a pointer.
+#[cfg(test)]
+fn parse_cat_file_batch(stdout: &[u8]) -> Vec<Option<PointerMeta>> {
+    parse_cat_file_batch_raw(stdout)
+        .into_iter()
+        .map(|entry| entry.and_then(|c| parse_pointer_meta(&String::from_utf8_lossy(&c))))
+        .collect()
 }
 
 fn unquote(text: &str) -> String {
@@ -3306,6 +3671,9 @@ mod tests {
         .is_err());
         assert!(validate_git_args(&["cat-file", "--batch"]).is_ok());
         assert!(validate_git_args(&["lfs", "ls-files", "-l"]).is_ok());
+        assert!(validate_git_args(&["lfs", "version"]).is_ok());
+        assert!(validate_git_args(&LFS_POINTER_GREP).is_ok());
+        assert!(validate_git_args(&["grep", "-l", "secret", "HEAD"]).is_err());
     }
 
     #[test]
@@ -3728,5 +4096,182 @@ mod tests {
             Some(won.oid.as_str())
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fast_local_ref_resolution_matches_git_across_states() {
+        let dir = temp_git_dir("fast-refs");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.test")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.test")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let repo = Repo::open(&dir).unwrap();
+
+        // Unborn repo.
+        assert_eq!(
+            repo.head_branch().unwrap().as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(repo.try_rev_parse("HEAD").unwrap(), None);
+        assert_eq!(repo.try_rev_parse("refs/heads/main").unwrap(), None);
+        assert_eq!(repo.try_rev_parse("origin/main").unwrap(), None);
+
+        // Normal commit with loose ref + remote tracking ref.
+        fs::write(dir.join("note.txt"), "hello\n").unwrap();
+        git(&["add", "note.txt"]);
+        git(&["commit", "-m", "initial"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &head]);
+        assert_eq!(
+            repo.head_branch().unwrap().as_deref(),
+            Some("refs/heads/main")
+        );
+        assert_eq!(
+            repo.try_rev_parse("HEAD").unwrap().as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            repo.try_rev_parse("origin/main").unwrap().as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            repo.try_rev_parse("refs/remotes/origin/main")
+                .unwrap()
+                .as_deref(),
+            Some(head.as_str())
+        );
+
+        // Packed refs (loose refs removed).
+        git(&["pack-refs", "--all", "--prune"]);
+        assert!(!dir.join(".git/refs/heads/main").exists());
+        assert_eq!(
+            repo.try_rev_parse("HEAD").unwrap().as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(
+            repo.try_rev_parse("origin/main").unwrap().as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(repo.try_rev_parse("refs/heads/missing").unwrap(), None);
+
+        // Detached HEAD.
+        git(&["checkout", "--detach", "HEAD"]);
+        assert_eq!(repo.head_branch().unwrap(), None);
+        assert_eq!(
+            repo.try_rev_parse("HEAD").unwrap().as_deref(),
+            Some(head.as_str())
+        );
+
+        // Multi-path manifest validator rules.
+        assert!(validate_git_args(&[
+            "reset",
+            "HEAD",
+            "--",
+            "Packages/manifest.json",
+            "Packages/packages-lock.json",
+        ])
+        .is_ok());
+        assert!(validate_git_args(&[
+            "add",
+            "--",
+            "Packages/manifest.json",
+            "Packages/packages-lock.json",
+        ])
+        .is_ok());
+        assert!(validate_git_args(&[
+            "reset",
+            "HEAD",
+            "--",
+            "Packages/manifest.json",
+            "Assets/other.txt",
+        ])
+        .is_err());
+        assert!(
+            validate_git_args(&["add", "--", "Packages/manifest.json", "Assets/other.txt",])
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_origin_url_and_equal_counts_match_git() {
+        let dir = temp_git_dir("fast-origin-counts");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.test")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.test")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let repo = Repo::open(&dir).unwrap();
+        assert_eq!(repo.fast_origin_url(), None);
+
+        let url = "https://forgejo.example.test/alice/proj.git";
+        repo.ensure_origin(url).unwrap();
+        assert_eq!(repo.fast_origin_url().as_deref(), Some(url));
+        repo.ensure_origin(url).unwrap();
+        assert!(repo
+            .ensure_origin("https://forgejo.example.test/alice/other.git")
+            .is_err());
+
+        // Equal HEAD and origin/main fast-path in counts().
+        git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "one"]);
+        let c1 = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &c1]);
+        assert_eq!(repo.counts().unwrap(), (0, 0));
+
+        // Ahead by 1 falls back to git rev-list.
+        fs::write(dir.join("a.txt"), "two\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "two"]);
+        assert_eq!(repo.counts().unwrap(), (0, 1));
+
+        // Ambiguous config sections defer to git.
+        let cfg_path = dir.join(".git").join("config");
+        let base_cfg = fs::read_to_string(&cfg_path).unwrap();
+        fs::write(
+            &cfg_path,
+            format!("{base_cfg}\n[include]\n\tpath = extra\n"),
+        )
+        .unwrap();
+        assert_eq!(repo.fast_origin_url(), None);
+        fs::write(
+            &cfg_path,
+            format!("{base_cfg}\n[url \"https://other/\"]\n\tinsteadOf = https://x/\n"),
+        )
+        .unwrap();
+        assert_eq!(repo.fast_origin_url(), None);
+        fs::write(&cfg_path, &base_cfg).unwrap();
+        assert_eq!(repo.fast_origin_url().as_deref(), Some(url));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

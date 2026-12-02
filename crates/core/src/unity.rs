@@ -288,6 +288,14 @@ impl ProcessLister for SystemLister {
                 "forced by VCC_GIT_SYNC_TEST_LISTER_FAIL".into(),
             ));
         }
+        // Fast path on Windows: check the Win32 process snapshot before
+        // starting PowerShell + CIM (~350-500ms each). When no `Unity.exe`
+        // process exists, there are no command lines to read. If the snapshot
+        // fails or any `Unity.exe` is present, fall through to PowerShell.
+        #[cfg(windows)]
+        if has_process_named_windows("Unity.exe") == Some(false) {
+            return Ok(Vec::new());
+        }
         let mut cmd = system_command();
         cmd.stdin(std::process::Stdio::null())
             .current_dir(std::env::temp_dir());
@@ -314,6 +322,74 @@ impl ProcessLister for SystemLister {
             Ok(parse_ps(&text))
         }
     }
+}
+
+#[cfg(windows)]
+fn has_process_named_windows(target: &str) -> Option<bool> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == 0 || snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+    let first = unsafe { Process32FirstW(snap, &mut entry) };
+    if first == 0 {
+        unsafe { CloseHandle(snap) };
+        return None;
+    }
+    let mut found = false;
+    loop {
+        let len = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+        if name.eq_ignore_ascii_case(target) {
+            found = true;
+            break;
+        }
+        if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+            break;
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    Some(found)
 }
 
 #[cfg(windows)]
@@ -860,6 +936,18 @@ mod tests {
         assert_eq!(
             monitor.view(Freshness::Fresh),
             ProcessView::NotRunning { unattributed: true }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_snapshot_sees_current_process_and_misses_absent_name() {
+        let current = std::env::current_exe().unwrap();
+        let name = current.file_name().unwrap().to_string_lossy();
+        assert_eq!(has_process_named_windows(&name), Some(true));
+        assert_eq!(
+            has_process_named_windows("vcc-git-sync-definitely-absent-exe.exe"),
+            Some(false)
         );
     }
 }

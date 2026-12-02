@@ -82,10 +82,19 @@ impl IntegrityReport {
 
 /// §8.1 intake view plus the §8.2 checks for paths about to be committed.
 pub fn inspect_project(repo: &Repo, large_file_bytes: u64) -> Result<IntegrityReport> {
+    let porcelain = repo.status_porcelain_all()?;
+    inspect_project_with_porcelain(repo, large_file_bytes, &porcelain)
+}
+
+pub(crate) fn inspect_project_with_porcelain(
+    repo: &Repo,
+    large_file_bytes: u64,
+    porcelain: &str,
+) -> Result<IntegrityReport> {
     let mut findings = Vec::new();
     inspect_unity_settings(&repo.path().join("ProjectSettings"), &mut findings);
     inspect_attributes(repo.path(), &mut findings);
-    let pending = pending_paths(repo)?;
+    let pending = parse_pending_paths(porcelain);
     inspect_pending(repo, &pending, large_file_bytes, &mut findings)?;
     inspect_case_and_names(repo.path(), &mut findings)?;
     Ok(finish(findings))
@@ -99,6 +108,15 @@ pub fn inspect_project(repo: &Repo, large_file_bytes: u64) -> Result<IntegrityRe
 /// git-lfs, or the wrong folder). Committing them would remove the files
 /// from the other PC on the next push.
 pub fn inspect_commit(repo: &Repo, large_file_bytes: u64) -> Result<IntegrityReport> {
+    let porcelain = repo.status_porcelain_all()?;
+    inspect_commit_with_porcelain(repo, large_file_bytes, &porcelain)
+}
+
+pub(crate) fn inspect_commit_with_porcelain(
+    repo: &Repo,
+    large_file_bytes: u64,
+    porcelain: &str,
+) -> Result<IntegrityReport> {
     let mut findings = Vec::new();
     if repo.lfs_needed_but_missing()? {
         findings.push(block(
@@ -107,7 +125,7 @@ pub fn inspect_commit(repo: &Repo, large_file_bytes: u64) -> Result<IntegrityRep
             "git-lfs が見つからない。LFS のファイルを取り出せていない可能性があるので commit しない。git-lfs を入れてから取り出し直す",
         ));
     }
-    let pending = pending_paths(repo)?;
+    let pending = parse_pending_paths(porcelain);
     inspect_pending(repo, &pending, large_file_bytes, &mut findings)?;
     inspect_case_and_names(repo.path(), &mut findings)?;
     Ok(finish(findings))
@@ -482,16 +500,9 @@ fn collect_rel(root: &Path, dir: &Path, out: &mut Vec<String>, depth: u32) -> Re
     Ok(())
 }
 
-fn pending_paths(repo: &Repo) -> Result<Vec<String>> {
-    let out = repo.run(&["status", "--porcelain=v1", "--untracked-files=all"])?;
-    if out.status != 0 {
-        return Err(Error::Git {
-            status: out.status,
-            output: out.stdout + &out.stderr,
-        });
-    }
+fn parse_pending_paths(stdout: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    for line in out.stdout.lines() {
+    for line in stdout.lines() {
         if line.len() < 4 {
             continue;
         }
@@ -504,7 +515,7 @@ fn pending_paths(repo: &Repo) -> Result<Vec<String>> {
             paths.push(path.to_string());
         }
     }
-    Ok(paths)
+    paths
 }
 
 pub fn ignored_paths(repo: &Repo) -> Result<Vec<String>> {

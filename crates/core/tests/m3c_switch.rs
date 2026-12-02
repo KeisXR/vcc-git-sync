@@ -292,7 +292,7 @@ fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
         if done() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
     panic!("timed out waiting for {what}");
 }

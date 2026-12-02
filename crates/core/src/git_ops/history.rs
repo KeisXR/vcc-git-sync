@@ -266,7 +266,9 @@ pub(super) fn allowed(args: &[&str]) -> bool {
             spec.strip_suffix("^{commit}").is_some_and(hex_prefix_ok)
         }
         ["merge-base", "--is-ancestor", oid, "HEAD"] => is_oid(oid),
-        ["ls-tree", "-r", "-z", "--full-tree", rev] => *rev == "HEAD" || is_oid(rev),
+        ["ls-tree", "-r", "-z", "--full-tree", rev] => {
+            *rev == "HEAD" || *rev == "refs/remotes/origin/main" || is_oid(rev)
+        }
         ["update-index", "-z", "--index-info"] => true,
         ["commit-tree", tree, "-p", parent, "-m", message] => {
             is_oid(tree) && is_oid(parent) && message_ok(message)

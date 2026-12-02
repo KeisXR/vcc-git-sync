@@ -1242,6 +1242,66 @@ fn lfs_restore_is_not_complete_from_a_listing_alone() {
     assert!(broken.detail.contains("ls-files"));
 }
 
+/// A path marked `binary` (or `-diff`) still holds a text pointer blob, and
+/// a user's `color.ui=always` must not hide it either: the LFS files of
+/// `HEAD` are found from the blobs, not from attributes or coloured output.
+#[test]
+fn lfs_pointers_are_found_for_binary_marked_paths_and_with_forced_colour() {
+    let lfs = Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !lfs {
+        return;
+    }
+    let tmp = Temp::new();
+    let dir = tmp.path().join("repo");
+    write_project(&dir, "n\n");
+    let repo = init_repository(&dir).unwrap();
+    let attributes = dir.join(".gitattributes");
+    let mut text = fs::read_to_string(&attributes).unwrap();
+    text.push_str("\n*.png binary\n*.bin filter=lfs -diff -text\n");
+    fs::write(&attributes, text).unwrap();
+    git_stdout(&dir, &["config", "color.ui", "always"]);
+    git_stdout(&dir, &["config", "diff.lfs.binary", "true"]);
+    let assets = dir.join("Assets");
+    fs::write(assets.join("dot.png"), b"\x89PNG\r\nnot-really").unwrap();
+    fs::write(assets.join("blob.bin"), b"\x00\x01binary-bytes").unwrap();
+    // A document that only mentions the pointer header is not a pointer.
+    fs::write(
+        assets.join("note.txt"),
+        "see version https://git-lfs.github.com/spec/v1 for the format\n",
+    )
+    .unwrap();
+    for (name, guid) in [("dot.png", 2), ("blob.bin", 3), ("note.txt", 4)] {
+        fs::write(
+            assets.join(format!("{name}.meta")),
+            format!("fileFormatVersion: 2\nguid: 1111111111111111111111111111111{guid}\n"),
+        )
+        .unwrap();
+    }
+    repo.commit_all("lfs files with binary attributes").unwrap();
+    let listed = git_stdout(&dir, &["lfs", "ls-files", "-n"]);
+    let listed: Vec<&str> = listed.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+
+    let report = repo.lfs_restore_status().unwrap();
+    assert!(report.applicable, "{report:?}");
+    assert_eq!(report.checked, 2, "{report:?}");
+    assert!(report.complete, "{report:?}");
+    assert!(report.unreadable_pointers.is_empty(), "{report:?}");
+
+    // Left as pointers in the worktree: the restore is not complete.
+    for name in ["dot.png", "blob.bin"] {
+        let blob = git_stdout(&dir, &["cat-file", "blob", &format!("HEAD:Assets/{name}")]);
+        fs::write(assets.join(name), format!("{blob}\n")).unwrap();
+    }
+    let pointers = repo.lfs_restore_status().unwrap();
+    assert!(!pointers.complete, "{pointers:?}");
+    assert_eq!(pointers.pointer_files.len(), 2, "{pointers:?}");
+}
+
 fn package_index(dir: &Path) -> Vec<String> {
     git_stdout(dir, &["ls-files", "--", "Packages"])
         .lines()

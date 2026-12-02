@@ -408,9 +408,21 @@ fn start_in_place_from_an_alcom_row_adds_only_sync_files_and_starts_syncing() {
 /// is allowed, and the screen gets the unencrypted note.
 #[test]
 fn plain_http_servers_follow_the_lan_rule_and_the_explicit_allowance() {
+    use vcc_git_sync::credentials::CredentialStore;
     let tmp = Temp::new();
     let server = Arc::new(FakeServer::new(&tmp.path.join("server")));
+    // A helper that keeps nothing: avoids hitting the real OS credential
+    // manager (which probes the fake LAN/example URLs and times out on Windows).
+    let gitconfig = tmp.path.join("gitconfig");
+    fs::write(
+        &gitconfig,
+        "[credential]\n\thelper = \"!f() { cat >/dev/null; }; f\"\n",
+    )
+    .unwrap();
     let (pc, _) = pc(&tmp.path, "pc", &server);
+    let pc = pc.with_credentials(CredentialStore {
+        config_file: Some(gitconfig),
+    });
 
     let state = pc
         .set_server("  http://192.168.1.20:3000  ", "alice")

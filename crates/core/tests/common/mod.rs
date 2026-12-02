@@ -11,45 +11,100 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use vcc_git_sync::sandbox::sandbox_mark_path;
 
 const MARK_SUFFIX: &str = ".vcc-git-sync-sandbox.json";
+const READY_MARKER: &str = ".ready";
 const STALE_TEMPLATE: Duration = Duration::from_secs(60 * 60);
 
 /// Where a template keeps a spare clone. [`copy_peer`] hands out copies of it.
 #[allow(dead_code)]
 pub const TEMPLATE_PEER: &str = "template-peer";
 
-/// Build a template directory for this process.
+/// Build or reuse a template directory keyed by `(name, current_exe stamp)`.
 ///
-/// Statics are never dropped, so a template outlives the test binary. It lives
-/// under the target directory, and the next run clears what an older run left.
+/// Sharing the read-only template across processes lets runners that spawn one
+/// process per test (such as `cargo-nextest`) build each world once per build
+/// instead of once per test, while still rebuilding whenever the test binary is
+/// recompiled. Each test copies the template into its own fresh temp directory
+/// via [`instantiate`] and never mutates the template itself.
 pub fn build_template(name: &str, build: impl FnOnce(&Path)) -> PathBuf {
     let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(parent).unwrap();
     let prefix = format!("template-{name}-");
-    remove_stale_templates(parent, &prefix);
-    let root = parent.join(format!("{prefix}{}", std::process::id()));
+    let stamp = exe_stamp();
+    let dir_name = format!("{prefix}{stamp}");
+    let lock_name = format!("{dir_name}.lock");
+    let root = parent.join(&dir_name);
+    let ready = root.join(READY_MARKER);
+    if ready.is_file() {
+        return root;
+    }
+
+    let lock_path = parent.join(&lock_name);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    let mut lock = fd_lock::RwLock::new(lock_file);
+    let _guard = lock.write().unwrap();
+
+    if ready.is_file() {
+        return root;
+    }
+    remove_stale_templates(parent, &prefix, &dir_name, &lock_name);
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     build(&root);
+    fs::write(&ready, b"ready\n").unwrap();
     root
 }
 
-fn remove_stale_templates(parent: &Path, prefix: &str) {
+fn exe_stamp() -> String {
+    let meta = std::env::current_exe()
+        .ok()
+        .and_then(|path| fs::metadata(path).ok());
+    if let Some(meta) = meta {
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|dur| dur.as_nanos())
+            .unwrap_or(0);
+        return format!("{len}-{mtime}");
+    }
+    format!("pid-{}", std::process::id())
+}
+
+fn remove_stale_templates(parent: &Path, prefix: &str, keep_dir: &str, keep_lock: &str) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if !name.starts_with(prefix) || name == keep_dir || name == keep_lock {
+            continue;
+        }
         let stale = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > STALE_TEMPLATE);
-        if stale && entry.file_name().to_string_lossy().starts_with(prefix) {
-            let _ = fs::remove_dir_all(entry.path());
+        if stale {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -97,7 +152,10 @@ fn copy_tree(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name == TEMPLATE_PEER || name.to_string_lossy().ends_with(MARK_SUFFIX) {
+        if name == TEMPLATE_PEER
+            || name == READY_MARKER
+            || name.to_string_lossy().ends_with(MARK_SUFFIX)
+        {
             continue;
         }
         let target = to.join(&name);

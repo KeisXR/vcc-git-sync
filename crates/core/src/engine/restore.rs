@@ -665,7 +665,7 @@ impl Engine {
         }
         report.pushed = true;
         report.steps.push("git-push".to_string());
-        let _ = self.fetch_plain();
+        let _ = self.repo.fetch_main_known();
         if self.options.engine_lock {
             self.release_after_send(&mut report)?;
         }

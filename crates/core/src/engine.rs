@@ -588,10 +588,10 @@ impl Engine {
         self.apply_persisted(&mut report);
         self.forget_resolved_shortage(&mut report);
         self.replay_journal(&mut report)?;
-        self.finish_status(&mut report)?;
+        let lock = self.finish_status_returning_lock(&mut report)?;
         self.reapply_terminal(&mut report);
         if self.options.engine_lock {
-            self.observe_lock(&mut report)?;
+            self.apply_observed_lock(&mut report, lock)?;
         }
         if !report.preview.is_empty() {
             return Ok(report);
@@ -814,7 +814,8 @@ impl Engine {
         if self.options.engine_lock {
             self.retry_release_if_pending(&mut report)?;
         }
-        if let Some(done) = self.stop_if_remote_has_no_main(&mut report)? {
+        let (stopped, known_main) = self.stop_if_remote_has_no_main(&mut report)?;
+        if let Some(done) = stopped {
             return Ok(done);
         }
         self.ensure_disk()?;
@@ -822,7 +823,7 @@ impl Engine {
         if !retry {
             self.note_journal("pull", "commit", false)?;
             self.local_commit(&mut report)?;
-            if let Some(done) = self.fetch_and_maybe_merge(&mut report)? {
+            if let Some(done) = self.fetch_and_maybe_merge(&mut report, known_main)? {
                 return Ok(done);
             }
         } else {
@@ -854,10 +855,11 @@ impl Engine {
         self.local_commit(&mut report)?;
         self.repo.ensure_origin(&self.options.remote)?;
         self.note_journal("push", "fetch", false)?;
-        if let Err(err) = self.fetch_plain() {
-            return self.offline_or_err(err, &mut report, true);
-        }
-        let div = self.divergence()?;
+        let has_main = match self.repo.fetch_main() {
+            Ok(has_main) => has_main,
+            Err(err) => return self.offline_or_err(err, &mut report, true),
+        };
+        let div = self.divergence_known(has_main)?;
         report.ahead = div.ahead;
         report.behind = div.behind;
         if div.remote_missing {
@@ -907,16 +909,20 @@ impl Engine {
             return Ok(report);
         }
         self.note_journal("push", "lfs-push", false)?;
-        if let Err(err) = self.repo.lfs_push_ref("main") {
-            report.git_push_attempted = false;
-            report.lfs_pushed = false;
-            report.phase = "pending-push".to_string();
-            report.messages.push(format!("LFS送信失敗: {err}"));
-            self.persist_from(&report, false, true)?;
-            return Ok(report);
-        }
+        let _lfs_sent = match self.repo.lfs_push_ref("main") {
+            Ok(sent) => sent,
+            Err(err) => {
+                report.git_push_attempted = false;
+                report.lfs_pushed = false;
+                report.phase = "pending-push".to_string();
+                report.messages.push(format!("LFS送信失敗: {err}"));
+                self.persist_from(&report, false, true)?;
+                return Ok(report);
+            }
+        };
         report.lfs_pushed = true;
         report.steps.push("lfs-push".to_string());
+        // Always, right before `main` goes out (DESIGN §6.3).
         if !self.confirm_lock(&mut report)? {
             return Ok(report);
         }
@@ -931,7 +937,7 @@ impl Engine {
         }
         report.pushed = true;
         report.steps.push("git-push".to_string());
-        let _ = self.fetch_plain();
+        let _ = self.repo.fetch_main_known();
         if self.options.engine_lock {
             self.release_after_send(&mut report)?;
         }
@@ -1055,24 +1061,38 @@ impl Engine {
         Ok(report)
     }
 
-    fn fetch_and_maybe_merge(&self, report: &mut EngineReport) -> Result<Option<EngineReport>> {
+    fn fetch_and_maybe_merge(
+        &self,
+        report: &mut EngineReport,
+        known_main: bool,
+    ) -> Result<Option<EngineReport>> {
         if self.unity("fetch") {
             return Ok(Some(self.mark_open(report, "fetch")?));
         }
         self.note_journal("pull", "fetch", false)?;
         let mut abort = self.abort_during("fetch");
-        match self.repo.fetch_main_interruptible(&mut abort) {
-            Ok(_) => report.steps.push("fetch".to_string()),
+        let fetched = if known_main {
+            self.repo
+                .fetch_main_known_interruptible(&mut abort)
+                .map(|()| true)
+        } else {
+            self.repo.fetch_main_interruptible(&mut abort)
+        };
+        let has_main = match fetched {
+            Ok(has_main) => {
+                report.steps.push("fetch".to_string());
+                has_main
+            }
             Err(Error::UnityInterrupted { .. }) => {
                 self.clear_our_index_lock();
                 return Ok(Some(self.mark_open(report, "fetch")?));
             }
             Err(err) => return self.offline_or_err(err, report, false).map(Some),
-        }
+        };
         if self.unity("after:fetch") {
             return Ok(Some(self.mark_open(report, "fetch")?));
         }
-        let div = self.divergence()?;
+        let div = self.divergence_known(has_main)?;
         report.ahead = div.ahead;
         report.behind = div.behind;
         if div.ahead > 0 && div.behind > 0 {
@@ -1100,8 +1120,9 @@ impl Engine {
             return Ok(());
         }
         self.note_journal("pull", "lfs-fetch", false)?;
+        let has_lfs = self.repo.lfs_objects_present()?;
         let mut abort = self.abort_during("lfs-fetch");
-        match self.repo.lfs_fetch_interruptible(&mut abort) {
+        match self.repo.lfs_fetch_interruptible_if(has_lfs, &mut abort) {
             Ok(()) => {
                 report.lfs_fetched = true;
                 report.steps.push("lfs-fetch".to_string());
@@ -1121,7 +1142,7 @@ impl Engine {
             return Ok(());
         }
         self.note_journal("pull", "lfs-checkout", false)?;
-        self.repo.lfs_checkout()?;
+        self.repo.lfs_checkout_if(has_lfs)?;
         report.lfs_checked_out = true;
         report.steps.push("lfs-checkout".to_string());
         if self.unity("after:lfs-checkout") {
@@ -1146,13 +1167,14 @@ impl Engine {
                 return Ok(());
             }
         };
+        let vrc_ok = self.vrc_available();
         if missing.is_empty() && !manifests_changed {
-            report.resolve_state = if self.vrc_available() {
+            report.resolve_state = if vrc_ok {
                 "not-needed".to_string()
             } else {
                 "missing-vrc-get".to_string()
             };
-            if !self.vrc_available() {
+            if !vrc_ok {
                 report
                     .messages
                     .push("vrc-get が PATH にありません。今回復元が必要な欠落は無い。".to_string());
@@ -1163,7 +1185,7 @@ impl Engine {
             *report = self.mark_open(report, "resolve")?;
             return Ok(());
         }
-        if !self.vrc_available() {
+        if !vrc_ok {
             report.resolve_state = "missing-vrc-get".to_string();
             report.phase = "resolve-failed".to_string();
             report.messages.push(
@@ -1354,7 +1376,7 @@ impl Engine {
         }
         report.pushed = true;
         report.steps.push("git-push".to_string());
-        let _ = self.fetch_plain();
+        let _ = self.repo.fetch_main_known();
         self.disarm_conflict(report);
         self.clear_conflict()?;
         self.finish_status(report)?;
@@ -1419,7 +1441,8 @@ impl Engine {
                 .to_string(),
         );
         report.steps.push("commit-tree".to_string());
-        if let Err(err) = self.repo.lfs_checkout() {
+        let has_lfs = self.repo.lfs_objects_present()?;
+        if let Err(err) = self.repo.lfs_checkout_if(has_lfs) {
             self.disarm_conflict(report);
             report.phase = "lfs-incomplete".to_string();
             report
@@ -1429,16 +1452,19 @@ impl Engine {
             return Ok(report.clone());
         }
         report.lfs_checked_out = true;
-        if let Err(err) = self.repo.lfs_push_ref("main") {
-            report.git_push_attempted = false;
-            self.disarm_conflict(report);
-            report.phase = "pending-push".to_string();
-            report.messages.push(format!("LFS送信失敗: {err}"));
-            self.persist_from(report, false, true)?;
-            return Ok(report.clone());
+        if has_lfs {
+            if let Err(err) = self.repo.run_ok(&["lfs", "push", "origin", "main"]) {
+                report.git_push_attempted = false;
+                self.disarm_conflict(report);
+                report.phase = "pending-push".to_string();
+                report.messages.push(format!("LFS送信失敗: {err}"));
+                self.persist_from(report, false, true)?;
+                return Ok(report.clone());
+            }
         }
         report.lfs_pushed = true;
         report.steps.push("lfs-push".to_string());
+        // Always, right before `main` goes out (DESIGN §6.3).
         if !self.confirm_lock(report)? {
             return Ok(report.clone());
         }
@@ -1453,7 +1479,7 @@ impl Engine {
         }
         report.pushed = true;
         report.steps.push("git-push".to_string());
-        let _ = self.fetch_plain();
+        let _ = self.repo.fetch_main_known();
         if self.options.engine_lock {
             self.release_after_send(report)?;
         }
@@ -1600,10 +1626,15 @@ impl Engine {
     }
 
     fn local_commit(&self, report: &mut EngineReport) -> Result<()> {
-        if !self.repo.dirty()? {
+        let porcelain = self.repo.status_porcelain_all()?;
+        if !self.repo.porcelain_has_real_change(&porcelain)? {
             return Ok(());
         }
-        let integrity = integrity::inspect_commit(&self.repo, self.options.large_file_bytes)?;
+        let integrity = integrity::inspect_commit_with_porcelain(
+            &self.repo,
+            self.options.large_file_bytes,
+            &porcelain,
+        )?;
         if integrity.blocking {
             return Err(Error::Integrity(integrity.blocking_message()));
         }
@@ -1815,7 +1846,7 @@ impl Engine {
         report: &mut EngineReport,
         id: &LockIdentity,
     ) -> Result<Option<EngineReport>> {
-        match self.repo.acquire_lock(&self.options.remote, id) {
+        match self.repo.acquire_lock_expect_free(&self.options.remote, id) {
             Ok(handle) => {
                 self.remember_mine(report, &handle.oid, true);
                 report.steps.push("lock-acquire".to_string());
@@ -2104,7 +2135,15 @@ impl Engine {
     /// release, or change a sticky phase. A stale `locked` phase is cleared
     /// only when the ref is gone, so the caller can compute the real phase.
     fn refresh_displayed_lock(&self, report: &mut EngineReport) {
-        match self.repo.read_lock() {
+        let _ = self.refresh_displayed_lock_returning(report);
+    }
+
+    fn refresh_displayed_lock_returning(
+        &self,
+        report: &mut EngineReport,
+    ) -> Result<Option<LockView>> {
+        let read = self.repo.read_lock();
+        match &read {
             Ok(None) => {
                 report.lock_state = "free".to_string();
                 report.lock_oid.clear();
@@ -2143,6 +2182,7 @@ impl Engine {
                 }
             }
         }
+        read
     }
 
     fn observe_lock(&self, report: &mut EngineReport) -> Result<()> {
@@ -2150,6 +2190,15 @@ impl Engine {
             self.refresh_displayed_lock(report);
             return Ok(());
         }
+        let read = self.repo.read_lock();
+        self.apply_observed_lock(report, read)
+    }
+
+    fn apply_observed_lock(
+        &self,
+        report: &mut EngineReport,
+        read: Result<Option<LockView>>,
+    ) -> Result<()> {
         let sticky = matches!(
             report.phase.as_str(),
             "paused-conflict"
@@ -2164,7 +2213,7 @@ impl Engine {
                 | "release-pending"
                 | "no-remote-main"
         );
-        match self.repo.read_lock() {
+        match read {
             Ok(None) => {
                 report.lock_state = "free".to_string();
                 report.lock_oid.clear();
@@ -2238,7 +2287,7 @@ impl Engine {
     fn stop_if_remote_has_no_main(
         &self,
         report: &mut EngineReport,
-    ) -> Result<Option<EngineReport>> {
+    ) -> Result<(Option<EngineReport>, bool)> {
         self.repo.ensure_origin(&self.options.remote)?;
         match self.repo.ls_remote("refs/heads/main") {
             Ok(None) => {
@@ -2262,10 +2311,10 @@ impl Engine {
                         .push("未コミットの変更はそのまま残す。".to_string());
                 }
                 self.refresh_displayed_lock(report);
-                Ok(Some(report.clone()))
+                Ok((Some(report.clone()), false))
             }
-            Ok(Some(_)) => Ok(None),
-            Err(err) if offline_text(&err) => Ok(None),
+            Ok(Some(_)) => Ok((None, true)),
+            Err(err) if offline_text(&err) => Ok((None, false)),
             Err(err) => Err(err),
         }
     }
@@ -2301,12 +2350,6 @@ impl Engine {
         }
         let out = self.repo.run_ok(&["rev-list", "--count", "HEAD"])?;
         Ok(out.stdout.trim().parse().unwrap_or(0))
-    }
-
-    fn fetch_plain(&self) -> Result<()> {
-        self.repo.ensure_origin(&self.options.remote)?;
-        self.repo.fetch_main()?;
-        Ok(())
     }
 
     fn offline_or_err(
@@ -2356,18 +2399,27 @@ impl Engine {
     }
 
     fn finish_status(&self, report: &mut EngineReport) -> Result<()> {
+        let _ = self.finish_status_returning_lock(report)?;
+        Ok(())
+    }
+
+    fn finish_status_returning_lock(
+        &self,
+        report: &mut EngineReport,
+    ) -> Result<Result<Option<LockView>>> {
         self.fill_refs(report)?;
-        self.refresh_displayed_lock(report);
+        let lock = self.refresh_displayed_lock_returning(report);
         if report.origin.is_some() && report.head.is_some() {
             if let Ok((behind, ahead)) = self.repo.counts() {
                 report.behind = behind;
                 report.ahead = ahead;
+                report.unpushed = ahead;
             }
-        }
-        if let Ok(n) = self.unpushed_commits() {
+        } else if let Ok(n) = self.unpushed_commits() {
             report.unpushed = n;
         }
-        let lfs = self.repo.lfs_restore_status()?;
+        let mut porcelain_cache = None;
+        let lfs = self.repo.lfs_restore_status_cached(&mut porcelain_cache)?;
         report.lfs_state = if !lfs.lfs_available {
             "unavailable".to_string()
         } else if lfs.complete {
@@ -2387,22 +2439,23 @@ impl Engine {
             Ok(missing) => (missing, None),
             Err(err) => (Vec::new(), Some(err)),
         };
+        let vrc_ok = self.vrc_available();
         if report.resolve_state.is_empty() {
             if unreadable.is_some() {
                 report.resolve_state = PACKAGES_UNREADABLE.to_string();
             } else if missing.is_empty() {
-                report.resolve_state = if self.vrc_available() {
+                report.resolve_state = if vrc_ok {
                     "not-needed".to_string()
                 } else {
                     "missing-vrc-get".to_string()
                 };
-            } else if self.vrc_available() {
+            } else if vrc_ok {
                 report.resolve_state = "needed".to_string();
             } else {
                 report.resolve_state = "missing-vrc-get".to_string();
             }
         }
-        if !self.vrc_available()
+        if !vrc_ok
             && !report
                 .messages
                 .iter()
@@ -2422,7 +2475,15 @@ impl Engine {
                 .messages
                 .push(format!("locked のフォルダが無い: {}", missing.join(", ")));
         }
-        let integrity = integrity::inspect_project(&self.repo, self.options.large_file_bytes)?;
+        let porcelain = match porcelain_cache {
+            Some(text) => text,
+            None => self.repo.status_porcelain_all()?,
+        };
+        let integrity = integrity::inspect_project_with_porcelain(
+            &self.repo,
+            self.options.large_file_bytes,
+            &porcelain,
+        )?;
         report.integrity_blocking = integrity.blocking;
         let terminal = matches!(
             report.phase.as_str(),
@@ -2442,7 +2503,7 @@ impl Engine {
             && report.ahead == 0
             && report.behind == 0
             && report.origin.is_some()
-            && !self.repo.dirty()?
+            && !self.repo.porcelain_has_real_change(&porcelain)?
             && lfs.complete
             && missing.is_empty()
             && unreadable.is_none()
@@ -2487,7 +2548,7 @@ impl Engine {
             }
             self.persist_lock_view(report)?;
         }
-        Ok(())
+        Ok(lock)
     }
 
     fn reapply_terminal(&self, report: &mut EngineReport) {
@@ -2613,21 +2674,20 @@ impl Engine {
         Ok(())
     }
 
-    fn divergence(&self) -> Result<Divergence> {
-        match self.repo.ls_remote("refs/heads/main")? {
-            None => Ok(Divergence {
+    fn divergence_known(&self, remote_has_main: bool) -> Result<Divergence> {
+        if !remote_has_main {
+            Ok(Divergence {
                 behind: 0,
                 ahead: u32::from(self.repo.try_rev_parse("HEAD")?.is_some()),
                 remote_missing: true,
-            }),
-            Some(_) => {
-                let (behind, ahead) = self.repo.counts()?;
-                Ok(Divergence {
-                    behind,
-                    ahead,
-                    remote_missing: false,
-                })
-            }
+            })
+        } else {
+            let (behind, ahead) = self.repo.counts()?;
+            Ok(Divergence {
+                behind,
+                ahead,
+                remote_missing: false,
+            })
         }
     }
 
@@ -2858,16 +2918,55 @@ impl Engine {
         let mut paths: Vec<String> = local_map.keys().chain(remote_map.keys()).cloned().collect();
         paths.sort();
         paths.dedup();
+        let local_tree = if local_map.values().any(|code| code != "D") {
+            self.repo.tree_entries("HEAD")?
+        } else {
+            BTreeMap::new()
+        };
+        let remote_tree = if remote_map.values().any(|code| code != "D") {
+            self.repo.tree_entries("refs/remotes/origin/main")?
+        } else {
+            BTreeMap::new()
+        };
+        let mut blob_oids = Vec::new();
+        for path in &paths {
+            for (map, tree) in [(&local_map, &local_tree), (&remote_map, &remote_tree)] {
+                if let Some(code) = map.get(path) {
+                    if code != "D" {
+                        if let Some(entry) = tree.get(path) {
+                            if entry.is_regular_file() {
+                                blob_oids.push(entry.oid.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        blob_oids.sort();
+        blob_oids.dedup();
+        let blob_meta = self.repo.blobs_size_and_lfs(&blob_oids)?;
         let mut files = Vec::with_capacity(paths.len());
         for path in paths {
             let local = match local_map.get(&path) {
-                Some(code) => Some(self.path_change("HEAD", &path, code, true)?),
+                Some(code) => Some(self.path_change_cached(
+                    "HEAD",
+                    &path,
+                    code,
+                    true,
+                    &local_tree,
+                    &blob_meta,
+                )?),
                 None => None,
             };
             let remote = match remote_map.get(&path) {
-                Some(code) => {
-                    Some(self.path_change("refs/remotes/origin/main", &path, code, false)?)
-                }
+                Some(code) => Some(self.path_change_cached(
+                    "refs/remotes/origin/main",
+                    &path,
+                    code,
+                    false,
+                    &remote_tree,
+                    &blob_meta,
+                )?),
                 None => None,
             };
             let conflict = match (&local, &remote) {
@@ -2884,12 +2983,14 @@ impl Engine {
         Ok(files)
     }
 
-    fn path_change(
+    fn path_change_cached(
         &self,
         rev: &str,
         path: &str,
         code: &str,
         local_side: bool,
+        tree: &BTreeMap<String, crate::git_ops::TreeEntry>,
+        blob_meta: &std::collections::HashMap<String, (u64, bool)>,
     ) -> Result<SideChange> {
         let kind = kind_label(code)?;
         let touched = self
@@ -2899,12 +3000,28 @@ impl Engine {
         let (identity, size, lfs) = if kind == "削除" {
             (None, None, false)
         } else {
-            let file = self
-                .repo
-                .ls_tree_file(rev, path)?
+            let entry = tree
+                .get(path)
                 .ok_or_else(|| Error::message(format!("ツリーに無い: {path}")))?;
-            let (size, lfs) = self.repo.blob_size_and_lfs(&file.oid)?;
-            (Some((file.mode, file.oid)), Some(size), lfs)
+            if entry.mode == "120000" || entry.mode == "160000" {
+                return Err(Error::message(format!(
+                    "symlink と gitlink はファイル選択の対象にしない: {path}"
+                )));
+            }
+            if !entry.is_regular_file() {
+                return Err(Error::message(format!(
+                    "通常ファイルではないので選ばない: {path} mode {}",
+                    entry.mode
+                )));
+            }
+            let &(size, lfs) = blob_meta
+                .get(&entry.oid)
+                .ok_or_else(|| Error::message(format!("blob のサイズを読めない: {path}")))?;
+            (
+                Some((entry.mode.clone(), entry.oid.clone())),
+                Some(size),
+                lfs,
+            )
         };
         let mtime = if local_side && kind != "削除" {
             worktree_mtime(&self.repo.path().join(path))

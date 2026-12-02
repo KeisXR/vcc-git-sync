@@ -550,11 +550,12 @@ impl Drop for FakeEditor {
 }
 
 fn wait_for(monitor: &UnityMonitor, want: bool) -> bool {
-    for _ in 0..50 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
         if (monitor.view(Freshness::Fresh) == ProcessView::Running) == want {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(30));
     }
     false
 }
