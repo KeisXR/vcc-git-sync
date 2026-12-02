@@ -7,6 +7,7 @@ pub mod autosync;
 pub mod bson_doc;
 pub mod catalog;
 pub mod conflict;
+pub mod connection;
 pub mod credentials;
 pub mod editor;
 pub mod engine;

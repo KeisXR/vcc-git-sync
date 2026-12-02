@@ -152,6 +152,17 @@
       <h2>アクセストークン</h2>
       <p id="token-state" class="note"></p>
       <label>
+        接続の文字列（サーバーの初回起動のログ、または登録済みの PC の「接続の文字列をコピー」で得られる vccsync1: で始まる1行）
+        <input id="connect-value" type="password" spellcheck="false" autocomplete="off" placeholder="vccsync1:…" />
+      </label>
+      <button id="connect-save" type="button">接続の文字列で登録</button>
+      <button id="connect-copy" type="button" class="secondary">接続の文字列をコピー（ほかの PC 用）</button>
+      <label class="check">
+        <input id="token-allow-http" type="checkbox" />
+        このサーバーに限って、暗号化されていない http:// でトークンを送ることを許可する（LAN・VPN の中のアドレスや名前なら不要）
+      </label>
+      <h3>手で入れる場合</h3>
+      <label>
         サーバーの URL
         <input id="token-url" type="text" spellcheck="false" placeholder="http://192.168.1.20:3000/ や https://forgejo.example.test/" />
       </label>
@@ -163,14 +174,10 @@
         トークン
         <input id="token-value" type="password" spellcheck="false" autocomplete="off" />
       </label>
-      <label class="check">
-        <input id="token-allow-http" type="checkbox" />
-        このサーバーに限って、暗号化されていない http:// でトークンを送ることを許可する（LAN・VPN の中のアドレスや名前なら不要）
-      </label>
       <button id="token-save" type="button">OS の資格情報ストアに登録</button>
       <button id="token-forget" type="button" class="secondary">登録を削除</button>
       <button id="server-save" type="button" class="secondary">URL とユーザー名だけ保存（ブラウザでサインインする場合）</button>
-      <p class="note">トークンはこのアプリのファイルには保存せず、OS の資格情報ストアにだけ渡します。取り込み（サーバーへのリポジトリ作成）には、トークンの権限に「repository: 読み書き」と「user: 読み書き」が要ります。</p>
+      <p class="note">接続の文字列はトークンを含むので、パスワードと同じく秘密です。トークンはこのアプリのファイルには保存せず、OS の資格情報ストアにだけ渡します。取り込み（サーバーへのリポジトリ作成）には、トークンの権限に「repository: 読み書き」と「user: 読み書き」が要ります。</p>
     </section>
     <p id="message" class="message" role="status"></p>
     <ul id="projects" class="projects"></ul>

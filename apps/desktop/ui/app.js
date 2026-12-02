@@ -461,6 +461,7 @@ function renderToken(state) {
   document.querySelector("#token-url").value = state.server_url || "";
   document.querySelector("#token-user").value = state.username || "";
   document.querySelector("#token-value").value = "";
+  document.querySelector("#connect-value").value = "";
   document.querySelector("#token-allow-http").checked = Boolean(state.plain_http_allowed);
   const text = state.registered
     ? "登録済みです（トークン自体は表示しません）。"
@@ -548,6 +549,36 @@ document.querySelector("#token-save").addEventListener("click", async () => {
       + (state.unencrypted_note ? ` ${state.unencrypted_note}` : "");
   } catch (error) {
     field.value = "";
+    showError(error);
+  }
+});
+// One pasted value with the URL, user name and token (vccsync1:…). The
+// backend reads it; the field is cleared whether it worked or not.
+document.querySelector("#connect-save").addEventListener("click", async () => {
+  const field = document.querySelector("#connect-value");
+  try {
+    const state = await tauriInvoke("token_connect", {
+      connection: field.value,
+      allowPlainHttp: document.querySelector("#token-allow-http").checked,
+    });
+    renderToken(state);
+    const problems = (state.check && state.check.problems) || [];
+    message.textContent = (problems.length
+      ? "接続の文字列で登録しましたが、直すところがあります（下の「アクセストークン」の欄）。"
+      : "接続の文字列で登録しました。")
+      + (state.unencrypted_note ? ` ${state.unencrypted_note}` : "");
+  } catch (error) {
+    field.value = "";
+    showError(error);
+  }
+});
+// The string for another PC goes to the clipboard only; it is not shown.
+document.querySelector("#connect-copy").addEventListener("click", async () => {
+  try {
+    const text = await tauriInvoke("token_connection_string");
+    await navigator.clipboard.writeText(text);
+    message.textContent = "接続の文字列をコピーしました。ほかの PC のアプリに貼り付けてください。パスワードと同じ秘密なので、チャットや公開の場所には貼らないでください。";
+  } catch (error) {
     showError(error);
   }
 });

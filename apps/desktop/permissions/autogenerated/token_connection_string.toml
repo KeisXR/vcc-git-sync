@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-token-connection-string"
+description = "Enables the token_connection_string command without any pre-configured scope."
+commands.allow = ["token_connection_string"]
+
+[[permission]]
+identifier = "deny-token-connection-string"
+description = "Denies the token_connection_string command without any pre-configured scope."
+commands.deny = ["token_connection_string"]

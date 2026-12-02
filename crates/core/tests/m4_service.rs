@@ -575,3 +575,125 @@ fn token_registration_checks_the_token_before_storing_it() {
         .is_err());
     assert_eq!(seen.lock().unwrap().len(), before);
 }
+
+/// A pasted connection string registers through the same path as the three
+/// fields (same check, same store, same plain-http rules), and a PC with
+/// the token registered can make the string for another PC.
+#[test]
+fn a_connection_string_registers_like_the_three_fields_and_can_be_made_again() {
+    use vcc_git_sync::connection::ConnectionString;
+    use vcc_git_sync::credentials::CredentialStore;
+    use vcc_git_sync::forgejo::AccessReport;
+    let tmp = Temp::new();
+    let server = Arc::new(FakeServer::new(&tmp.path.join("server")));
+    // A helper that keeps one credential in a file of the test folder, so
+    // the OS store is never touched and the token can be read back.
+    let vault = tmp.path.join("vault.txt").display().to_string();
+    let vault = vault.replace('\\', "/");
+    let gitconfig = tmp.path.join("gitconfig");
+    fs::write(
+        &gitconfig,
+        format!(
+            "[credential]\n\thelper = \"!f() {{ case $1 in store) cat > '{vault}' ;; get) cat >/dev/null; test -f '{vault}' && cat '{vault}' ;; erase) cat >/dev/null; rm -f '{vault}' ;; esac; }}; f\"\n"
+        ),
+    )
+    .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let (pc, _) = pc(&tmp.path, "pc", &server);
+    let pc = pc
+        .with_credentials(CredentialStore {
+            config_file: Some(gitconfig),
+        })
+        .with_access_checker(Arc::new(move |base, user, token, allowed| {
+            log.lock()
+                .unwrap()
+                .push(format!("{base} {user} {}", allowed.len()));
+            if token == "tok-rejected-000000" {
+                return AccessReport {
+                    reachable: true,
+                    token_valid: Some(false),
+                    problems: vec!["トークンが無効です（401）。".to_string()],
+                    ..AccessReport::default()
+                };
+            }
+            AccessReport {
+                reachable: true,
+                token_valid: Some(true),
+                can_read_repository: Some(true),
+                can_write_repository: Some(true),
+                can_create_repository: Some(true),
+                root_url_status: RootUrlStatus::Ok,
+                server_root_url: Some(base.to_string()),
+                ..AccessReport::default()
+            }
+        }));
+    let token = "tok-conn-SECRET-0123";
+
+    // Not a connection string: refused before the server is asked.
+    let saved = pc.settings();
+    let err = pc.connect("tok-conn-SECRET-0123").unwrap_err().to_string();
+    assert!(err.contains("vccsync1:"), "{err}");
+    assert!(!err.contains(token), "{err}");
+    assert!(seen.lock().unwrap().is_empty());
+
+    // A rejected token is not stored, and the message does not repeat it.
+    let rejected =
+        ConnectionString::new("http://192.168.1.20:3000", "alice", "tok-rejected-000000");
+    let err = pc.connect(&rejected.encode()).unwrap_err().to_string();
+    assert!(err.contains("保存しませんでした"), "{err}");
+    assert!(!err.contains("tok-rejected"), "{err}");
+    assert!(!err.contains(&rejected.encode()), "{err}");
+    assert_eq!(pc.settings(), saved, "nothing saved");
+
+    // A good string, pasted with line breaks around it.
+    let text = ConnectionString::new(" http://192.168.1.20:3000 ", " alice ", token).encode();
+    let state = pc.connect(&format!("\r\n {text}\n")).unwrap();
+    assert!(state.registered, "{state:?}");
+    assert_eq!(state.server_url, "http://192.168.1.20:3000/");
+    assert_eq!(state.username, "alice");
+    assert_eq!(state.transport, "lan-http");
+    let check = state.check.clone().unwrap();
+    assert_eq!(check.root_url_status, RootUrlStatus::Ok);
+    assert!(check.ok(), "{check:?}");
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        "http://192.168.1.20:3000/ alice 0",
+        "checked with the trimmed URL and user"
+    );
+    let settings = fs::read_to_string(
+        pc.registry_options()
+            .config_path
+            .with_file_name("settings.json"),
+    )
+    .unwrap();
+    assert!(!settings.contains(token), "{settings}");
+    assert!(!serde_json::to_string(&state).unwrap().contains(token));
+
+    // The string made again on this PC carries the same three values.
+    let again = pc.connection_string(None, None).unwrap();
+    let parsed = ConnectionString::parse(&again).unwrap();
+    assert_eq!(parsed.url(), "http://192.168.1.20:3000/");
+    assert_eq!(parsed.username(), "alice");
+    assert_eq!(parsed.token(), token);
+    let named = pc
+        .connection_string(Some("http://192.168.1.20:3000"), Some("alice"))
+        .unwrap();
+    assert_eq!(ConnectionString::parse(&named).unwrap(), parsed);
+    // Another server, with no user name known for it: refused.
+    let err = pc
+        .connection_string(Some("https://other.example.test/"), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ユーザー名"), "{err}");
+
+    // A public plain-http server is refused before the checker is asked,
+    // unless allowed for this one server.
+    let public = ConnectionString::new("http://forgejo.example.test/", "alice", token).encode();
+    let before = seen.lock().unwrap().len();
+    assert!(pc.connect(&public).is_err());
+    assert_eq!(seen.lock().unwrap().len(), before);
+    let state = pc.connect_with(&public, true).unwrap();
+    assert_eq!(state.transport, "allowed-http");
+    assert!(state.plain_http_allowed);
+}

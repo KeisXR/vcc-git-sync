@@ -174,6 +174,11 @@ impl Secret {
         &self.username
     }
 
+    /// The password or token, for building a connection string on this PC.
+    pub(crate) fn password(&self) -> &str {
+        &self.password
+    }
+
     /// The header value. The caller wipes it; the joined and encoded
     /// intermediates are wiped here (Base64 is the token in another form).
     fn basic(&self) -> String {

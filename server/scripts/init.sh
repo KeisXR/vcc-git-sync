@@ -3,6 +3,9 @@
 #
 # - Creates the admin user and an access token for vcc-git-sync with the
 #   scopes it needs (write:repository, write:user), and prints them once.
+#   The token is printed inside a connection string (`vccsync1:` + base64url
+#   of {"v":1,"url":...,"user":...,"token":...}), which the app takes in one
+#   paste (docs/DESIGN.md "接続の文字列").
 # - Writes /data/gitea/.vcc-git-sync-init-done; later runs print a short note and
 #   exit 0 without touching anything.
 #
@@ -19,10 +22,35 @@ SCOPES=write:repository,write:user
 
 fj() { forgejo --config "$CONF" --work-path /data/gitea "$@"; }
 
+# A JSON string body: \ and " escaped. Control characters cannot be in a
+# URL, a user name or a token, so they stop the script instead.
+json_str() {
+  case "$1" in
+    *[[:cntrl:]]*)
+      echo "init: $2 contains a control character; cannot build the connection string." >&2
+      return 1 ;;
+  esac
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# vccsync1: + base64url without padding of the JSON (one line).
+connection_string() {
+  url=$(json_str "$1" FORGEJO_ROOT_URL) || return 1
+  user=$(json_str "$2" FORGEJO_ADMIN_USER) || return 1
+  tok=$(json_str "$3" "the token") || return 1
+  printf 'vccsync1:'
+  printf '{"v":1,"url":"%s","user":"%s","token":"%s"}' "$url" "$user" "$tok" |
+    base64 | tr '+/' '-_' | tr -d '=\n'
+}
+
 if [ -f "$MARK" ]; then
   echo "init: already set up ($(cat "$MARK")). Nothing to do."
   exit 0
 fi
+
+# Refuse values the connection string cannot carry before anything is made.
+json_str "${FORGEJO_ROOT_URL:-}" FORGEJO_ROOT_URL >/dev/null
+json_str "$USER_NAME" FORGEJO_ADMIN_USER >/dev/null
 
 if [ ! -f "$CONF" ]; then
   echo "init: $CONF not found; Forgejo has not finished its first start." >&2
@@ -52,6 +80,8 @@ token=$(fj admin user generate-access-token --username "$USER_NAME" \
 token=$(fj admin user generate-access-token --username "$USER_NAME" \
   --token-name "$TOKEN_NAME-$(date -u +%Y%m%d%H%M%S)" --scopes "$SCOPES" --raw)
 
+connection=$(connection_string "${FORGEJO_ROOT_URL}" "$USER_NAME" "$token")
+
 date -u +%Y-%m-%dT%H:%M:%SZ > "$MARK"
 
 shown_password=${password:-********}
@@ -67,8 +97,10 @@ cat <<MSG
  Admin user : ${USER_NAME}
  Password   : ${shown_password}
               ${password_note}
- App token  : ${token}
-              scopes: ${SCOPES}
+ Connection : ${connection}
+              Paste this one line into the app (接続の文字列).
+              It holds the app token (scopes: ${SCOPES}):
+              keep it secret like a password.
 ================================================================
 
 MSG

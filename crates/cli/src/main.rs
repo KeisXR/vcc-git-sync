@@ -27,12 +27,15 @@ use serde::Serialize;
 use serde_json::json;
 use vcc_git_sync::autosync::AutoSettings;
 use vcc_git_sync::catalog::{default_vcc_root, list_projects, ListOptions, ListReport};
+use vcc_git_sync::connection::ConnectionString;
 use vcc_git_sync::credentials::CredentialStore;
 use vcc_git_sync::engine::{
     Engine, EngineOptions, EngineReport, HistoryReport, RecoverChoice, RestorePlan, RestoreReport,
     HISTORY_DEFAULT_LIMIT,
 };
-use vcc_git_sync::forgejo::{server_base, ForgejoClient, LocalServer, Secret, ServerApi};
+use vcc_git_sync::forgejo::{
+    server_base, ForgejoClient, LocalServer, RootUrlStatus, Secret, ServerApi,
+};
 use vcc_git_sync::git_ops::{
     ConflictSave, Divergence, InitialPushReport, LfsRestoreReport, LockHandle, LockIdentity,
     LockView, Repo, StatusReport,
@@ -53,7 +56,8 @@ use vcc_git_sync::sandbox::{
     mark_existing_sandbox, require_sandbox, require_sync_target, sandbox_copy, SandboxCopy,
 };
 use vcc_git_sync::service::{
-    clone_listed, engine_options, record_clone, server_listing, CloneOutcome,
+    clone_listed, engine_options, record_clone, server_listing, AppService, CloneOutcome,
+    TokenState,
 };
 use vcc_git_sync::transport::{site_key, token_transport, UNENCRYPTED_NOTICE};
 use vcc_git_sync::unity::{Freshness, ProcessView, UnityDetector, UnityMonitor};
@@ -257,6 +261,33 @@ enum AppAction {
         dest: PathBuf,
         #[command(flatten)]
         server: ServerOpts,
+    },
+    /// Register the server from a connection string (`vccsync1:...`, printed
+    /// by the server's first start or by `connection-string` on a PC that
+    /// is already connected). The string carries the URL, the user name and
+    /// the token; the token goes to the OS credential store, as with the
+    /// app's token form. The string is read from stdin (one line when typed
+    /// or pasted into a terminal), or from the environment variable named
+    /// by --from-env. It is never an argument.
+    Connect {
+        /// Name of an environment variable holding the connection string.
+        #[arg(long, value_name = "NAME")]
+        from_env: Option<String>,
+        /// Send the token over plain http to the server in the string
+        /// (`http://host:port/`, the same server) although it is not a LAN or
+        /// VPN address or name. LAN servers need no flag.
+        #[arg(long, value_name = "URL")]
+        allow_plain_http: Option<String>,
+    },
+    /// Print the connection string for a server whose token is registered on
+    /// this PC, to paste on another PC. It is a secret, like a password.
+    ConnectionString {
+        /// Forgejo URL. Defaults to the one the app saved.
+        #[arg(long)]
+        server: Option<String>,
+        /// User name. Defaults to the one the app saved for that server.
+        #[arg(long)]
+        user: Option<String>,
     },
 }
 
@@ -683,6 +714,45 @@ fn app_command(
 ) -> vcc_git_sync::Result<()> {
     let options = registry_options(config.as_deref(), root.as_deref());
     match action {
+        AppAction::Connect {
+            from_env,
+            allow_plain_http,
+        } => {
+            let text = match &from_env {
+                Some(name) => connection_from_env(name)?,
+                None => connection_from_stdin()?,
+            };
+            let allow = match allow_plain_http.as_deref() {
+                Some(flag) => {
+                    // The allowance must name the server in the string.
+                    let parsed = ConnectionString::parse(&text)?;
+                    let server = server_base(parsed.url())?;
+                    plain_http_list(&AutoSettings::default(), Some(flag), Some(&server))?;
+                    true
+                }
+                None => false,
+            };
+            let state = app_service(&options).connect_with(&text, allow)?;
+            drop(text);
+            if let Some(note) = &state.unencrypted_note {
+                eprintln!("注意: {note}（{}）", state.server_url);
+            }
+            emit(json, &state, || print_token_state(&state));
+            Ok(())
+        }
+        AppAction::ConnectionString { server, user } => {
+            let text =
+                app_service(&options).connection_string(server.as_deref(), user.as_deref())?;
+            eprintln!(
+                "注意: 接続の文字列はパスワードと同じ秘密です。信頼できる PC にだけ渡し、チャットや公開の場所に貼らないでください。"
+            );
+            if json {
+                print_json(&json!({ "connection_string": text }))?;
+            } else {
+                println!("{text}");
+            }
+            Ok(())
+        }
         AppAction::List => {
             let report = list_registry(&options)?;
             emit(json, &report, || print_registry(&report));
@@ -1330,6 +1400,104 @@ fn apply_token(
         Some(url) => repo.allow_http_token_for(url),
         None => repo,
     })
+}
+
+/// The service the app uses, on this config, for token registration.
+fn app_service(options: &RegistryOptions) -> AppService {
+    let exe = std::env::current_exe().unwrap_or_default();
+    AppService::new(options.clone(), exe)
+}
+
+/// The connection string in the environment variable `name`.
+fn connection_from_env(name: &str) -> vcc_git_sync::Result<String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(Error::safety(
+            "--from-env には環境変数の名前（英数字と _）を書いてください",
+        ));
+    }
+    std::env::var(name).map_err(|_| {
+        Error::message(format!(
+            "{name} が設定されていません。接続の文字列は環境変数か標準入力で渡します（引数では受け取りません）"
+        ))
+    })
+}
+
+/// The connection string on stdin: one line from a terminal, otherwise all
+/// of it (the parser ignores the line breaks around it).
+fn connection_from_stdin() -> vcc_git_sync::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    let mut text = String::new();
+    let read = if stdin.is_terminal() {
+        eprintln!("接続の文字列を貼り付けて Enter を押してください:");
+        stdin.read_line(&mut text).map(|_| ())
+    } else {
+        stdin.lock().read_to_string(&mut text).map(|_| ())
+    };
+    read.map_err(|err| Error::message(format!("標準入力を読めません: {err}")))?;
+    if text.trim().is_empty() {
+        return Err(Error::message(
+            "接続の文字列がありません。標準入力に渡すか、--from-env で環境変数の名前を指定してください（引数では受け取りません）",
+        ));
+    }
+    Ok(text)
+}
+
+fn print_token_state(state: &TokenState) {
+    println!("サーバー: {}", state.server_url);
+    println!("ユーザー: {}", state.username);
+    println!(
+        "トークン: {}",
+        if state.registered {
+            "この PC の資格情報ストアに登録済み"
+        } else {
+            "未登録"
+        }
+    );
+    if let Some(problem) = &state.helper_problem {
+        println!("資格情報ストア: {problem}");
+    }
+    let Some(check) = &state.check else {
+        return;
+    };
+    let yes_no = |value: Option<bool>| match value {
+        Some(true) => "はい",
+        Some(false) => "いいえ",
+        None => "不明",
+    };
+    println!(
+        "サーバーに届く: {}",
+        if check.reachable {
+            "はい"
+        } else {
+            "いいえ"
+        }
+    );
+    println!("トークンが有効: {}", yes_no(check.token_valid));
+    if let Some(login) = &check.login {
+        println!("トークンの利用者: {login}");
+    }
+    println!("リポジトリを読める: {}", yes_no(check.can_read_repository));
+    println!("リポジトリに書ける: {}", yes_no(check.can_write_repository));
+    println!(
+        "リポジトリを作れる: {}",
+        yes_no(check.can_create_repository)
+    );
+    let root = match check.root_url_status {
+        RootUrlStatus::Ok => "ok（サーバーの ROOT_URL と一致）".to_string(),
+        RootUrlStatus::Mismatch => format!(
+            "不一致（サーバーの ROOT_URL: {}）",
+            check.server_root_url.as_deref().unwrap_or("?")
+        ),
+        RootUrlStatus::Unknown => "不明".to_string(),
+    };
+    println!("ROOT_URL: {root}");
+    for problem in &check.problems {
+        println!("問題: {problem}");
+    }
+    for note in &check.notes {
+        println!("メモ: {note}");
+    }
 }
 
 /// The token in the environment variable `name`. It is never an argument.

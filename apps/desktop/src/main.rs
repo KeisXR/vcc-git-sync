@@ -171,6 +171,8 @@ fn main() {
             token_state,
             token_register,
             token_forget,
+            token_connect,
+            token_connection_string,
             autostart_get,
             autostart_set,
             settings_get,
@@ -540,6 +542,36 @@ async fn token_register(
                 &token,
                 allow_plain_http.unwrap_or(false),
             )
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+/// A pasted connection string (URL, user name and token in one value).
+/// Registered through the same path as [`token_register`]; the string is
+/// dropped afterwards.
+#[tauri::command]
+async fn token_connect(
+    service: State<'_, Arc<AppService>>,
+    connection: String,
+    allow_plain_http: Option<bool>,
+) -> Result<TokenState, String> {
+    let service = service.inner().clone();
+    blocking(move || {
+        service
+            .connect_with(&connection, allow_plain_http.unwrap_or(false))
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+/// The connection string of the saved server, for another PC. A secret.
+#[tauri::command]
+async fn token_connection_string(service: State<'_, Arc<AppService>>) -> Result<String, String> {
+    let service = service.inner().clone();
+    blocking(move || {
+        service
+            .connection_string(None, None)
             .map_err(|err| err.to_string())
     })
     .await
