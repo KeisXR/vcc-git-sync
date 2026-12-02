@@ -279,6 +279,30 @@ enum AppAction {
         #[arg(long, value_name = "URL")]
         allow_plain_http: Option<String>,
     },
+    /// Register the server with its address and the one-time passphrase
+    /// (合言葉) that `server/setup.sh pair` (or `setup.ps1 pair`) shows on
+    /// the server. This PC gets its own token, named after the PC, in the OS
+    /// credential store, as with `connect`; the passphrase is not kept and
+    /// is not needed again. The passphrase is read from stdin (one line when
+    /// typed), or from the environment variable named by --from-env. It is
+    /// never an argument.
+    Pair {
+        /// Server address as setup.sh shows it (`http://192.168.1.20:3000/`).
+        #[arg(long)]
+        server: String,
+        /// User name on the server. Defaults to `vcc`, the one the server
+        /// setup creates unless its .env names another.
+        #[arg(long)]
+        user: Option<String>,
+        /// Name of an environment variable holding the passphrase.
+        #[arg(long, value_name = "NAME")]
+        from_env: Option<String>,
+        /// Send the passphrase and the token over plain http to this server
+        /// (`http://host:port/`, the same as --server) although it is not a
+        /// LAN or VPN address or name. LAN servers need no flag.
+        #[arg(long, value_name = "URL")]
+        allow_plain_http: Option<String>,
+    },
     /// Print the connection string for a server whose token is registered on
     /// this PC, to paste on another PC. It is a secret, like a password.
     ConnectionString {
@@ -719,8 +743,11 @@ fn app_command(
             allow_plain_http,
         } => {
             let text = match &from_env {
-                Some(name) => connection_from_env(name)?,
-                None => connection_from_stdin()?,
+                Some(name) => secret_from_env(name, "接続の文字列")?,
+                None => secret_from_stdin(
+                    "接続の文字列",
+                    "接続の文字列を貼り付けて Enter を押してください:",
+                )?,
             };
             let allow = match allow_plain_http.as_deref() {
                 Some(flag) => {
@@ -738,6 +765,49 @@ fn app_command(
                 eprintln!("注意: {note}（{}）", state.server_url);
             }
             emit(json, &state, || print_token_state(&state));
+            Ok(())
+        }
+        AppAction::Pair {
+            server,
+            user,
+            from_env,
+            allow_plain_http,
+        } => {
+            // Refuse a public plain-http server before the passphrase is read.
+            let base = server_base(&server)?;
+            let allowed = plain_http_list(
+                &AutoSettings::default(),
+                allow_plain_http.as_deref(),
+                Some(&base),
+            )?;
+            let service = app_service(&options);
+            let mut saved = service.settings().plain_http_allowed;
+            saved.extend(allowed);
+            token_transport(&base, &saved)?;
+            let passphrase = match &from_env {
+                Some(name) => secret_from_env(name, "合言葉")?,
+                None => secret_from_stdin(
+                    "合言葉",
+                    "サーバーに表示された合言葉を入れて Enter を押してください:",
+                )?,
+            };
+            let outcome = service.pair(
+                &base,
+                user.as_deref(),
+                &passphrase,
+                allow_plain_http.is_some(),
+            )?;
+            drop(passphrase);
+            if let Some(note) = &outcome.state.unencrypted_note {
+                eprintln!("注意: {note}（{}）", outcome.state.server_url);
+            }
+            emit(json, &outcome, || {
+                println!(
+                    "この PC のトークン「{}」を作りました。合言葉はもう要りません。",
+                    outcome.token_name
+                );
+                print_token_state(&outcome.state);
+            });
             Ok(())
         }
         AppAction::ConnectionString { server, user } => {
@@ -1408,8 +1478,9 @@ fn app_service(options: &RegistryOptions) -> AppService {
     AppService::new(options.clone(), exe)
 }
 
-/// The connection string in the environment variable `name`.
-fn connection_from_env(name: &str) -> vcc_git_sync::Result<String> {
+/// A secret (`what`: the connection string or the passphrase) in the
+/// environment variable `name`.
+fn secret_from_env(name: &str, what: &str) -> vcc_git_sync::Result<String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(Error::safety(
             "--from-env には環境変数の名前（英数字と _）を書いてください",
@@ -1417,28 +1488,28 @@ fn connection_from_env(name: &str) -> vcc_git_sync::Result<String> {
     }
     std::env::var(name).map_err(|_| {
         Error::message(format!(
-            "{name} が設定されていません。接続の文字列は環境変数か標準入力で渡します（引数では受け取りません）"
+            "{name} が設定されていません。{what}は環境変数か標準入力で渡します（引数では受け取りません）"
         ))
     })
 }
 
-/// The connection string on stdin: one line from a terminal, otherwise all
-/// of it (the parser ignores the line breaks around it).
-fn connection_from_stdin() -> vcc_git_sync::Result<String> {
+/// A secret (`what`) on stdin: one line from a terminal (after `prompt`),
+/// otherwise all of it (the parsers ignore the line breaks around it).
+fn secret_from_stdin(what: &str, prompt: &str) -> vcc_git_sync::Result<String> {
     use std::io::{IsTerminal, Read};
     let stdin = std::io::stdin();
     let mut text = String::new();
     let read = if stdin.is_terminal() {
-        eprintln!("接続の文字列を貼り付けて Enter を押してください:");
+        eprintln!("{prompt}");
         stdin.read_line(&mut text).map(|_| ())
     } else {
         stdin.lock().read_to_string(&mut text).map(|_| ())
     };
     read.map_err(|err| Error::message(format!("標準入力を読めません: {err}")))?;
     if text.trim().is_empty() {
-        return Err(Error::message(
-            "接続の文字列がありません。標準入力に渡すか、--from-env で環境変数の名前を指定してください（引数では受け取りません）",
-        ));
+        return Err(Error::message(format!(
+            "{what}がありません。標準入力に渡すか、--from-env で環境変数の名前を指定してください（引数では受け取りません）",
+        )));
     }
     Ok(text)
 }

@@ -151,6 +151,22 @@
     <section class="panel">
       <h2>アクセストークン</h2>
       <p id="token-state" class="note"></p>
+      <h3>サーバーのアドレスと合言葉で登録</h3>
+      <p class="note">サーバーで setup.sh pair（Windows のサーバーは setup.ps1 pair）を実行すると、アドレスと合言葉が表示されます。合言葉は1回だけ、10 分だけ使えます。登録すると、この PC 専用のトークンが OS の資格情報ストアに入り、合言葉はもう要りません。</p>
+      <label>
+        サーバーのアドレス
+        <input id="pair-url" type="text" spellcheck="false" placeholder="http://192.168.1.20:3000/" />
+      </label>
+      <label>
+        合言葉
+        <input id="pair-value" type="password" spellcheck="false" autocomplete="off" placeholder="ABCDE-FGHJK" />
+      </label>
+      <label>
+        ユーザー名（サーバーが表示したときだけ。空なら vcc）
+        <input id="pair-user" type="text" spellcheck="false" autocomplete="off" placeholder="vcc" />
+      </label>
+      <button id="pair-save" type="button">合言葉で登録</button>
+      <h3>接続の文字列で登録</h3>
       <label>
         接続の文字列（サーバーの初回起動のログ、または登録済みの PC の「接続の文字列をコピー」で得られる vccsync1: で始まる1行）
         <input id="connect-value" type="password" spellcheck="false" autocomplete="off" placeholder="vccsync1:…" />
@@ -159,7 +175,7 @@
       <button id="connect-copy" type="button" class="secondary">接続の文字列をコピー（ほかの PC 用）</button>
       <label class="check">
         <input id="token-allow-http" type="checkbox" />
-        このサーバーに限って、暗号化されていない http:// でトークンを送ることを許可する（LAN・VPN の中のアドレスや名前なら不要）
+        このサーバーに限って、暗号化されていない http:// で合言葉やトークンを送ることを許可する（LAN・VPN の中のアドレスや名前なら不要）
       </label>
       <h3>手で入れる場合</h3>
       <label>

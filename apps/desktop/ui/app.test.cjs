@@ -787,6 +787,53 @@ test('the token form sends the http allowance and shows the unencrypted note', a
   assert.equal(a.document.querySelector('#token-allow-http').checked, false);
 });
 
+test('the server address and passphrase register this PC and the passphrase is cleared', async () => {
+  const a = await app({
+    token_pair: () => ({
+      server_url: 'http://192.168.1.20:3000/', username: 'vcc', registered: true,
+      transport: 'lan-http', plain_http_allowed: false,
+      unencrypted_note: 'この接続は暗号化されていません。',
+      token_name: 'vcc-git-sync-pc-a',
+      check: { reachable: true, token_valid: true, can_create_repository: true, root_url_status: 'ok', problems: [], notes: [] },
+    }),
+  });
+  a.document.querySelector('#pair-url').value = ' http://192.168.1.20:3000 ';
+  a.document.querySelector('#pair-value').value = 'abcde-fghjk';
+  await a.document.querySelector('#pair-save').listeners.click();
+  const call = a.calls.find(c => c.command === 'token_pair');
+  assert.equal(call.args.serverUrl, 'http://192.168.1.20:3000');
+  // Sent as typed; the backend normalizes it. No user name: the default.
+  assert.equal(call.args.passphrase, 'abcde-fghjk');
+  assert.equal(call.args.username, null);
+  assert.equal(call.args.allowPlainHttp, false);
+  assert.equal(a.calls.filter(c => c.command === 'token_register' || c.command === 'token_connect').length, 0);
+  assert.equal(a.document.querySelector('#pair-value').value, '');
+  assert.equal(a.document.querySelector('#pair-url').value, 'http://192.168.1.20:3000/');
+  assert.equal(a.document.querySelector('#token-user').value, 'vcc');
+  const text = a.document.querySelector('#message').textContent;
+  assert.match(text, /vcc-git-sync-pc-a/);
+  assert.match(text, /合言葉はもう要りません/);
+  assert.match(text, /暗号化されていません/);
+  assert.doesNotMatch(text, /abcde/i);
+  assert.match(a.document.querySelector('#token-state').textContent, /アドレスの設定も合っています/);
+});
+
+test('a refused passphrase is cleared, the reason is shown, and a user name is passed on', async () => {
+  const a = await app({
+    token_pair: () => { throw '合言葉が違うか、期限が切れています（401）。'; },
+  });
+  a.document.querySelector('#pair-url').value = 'http://192.168.1.20:3000/';
+  a.document.querySelector('#pair-user').value = ' alice ';
+  a.document.querySelector('#pair-value').value = 'ABCDE-FGHJK';
+  a.document.querySelector('#token-allow-http').checked = true;
+  await a.document.querySelector('#pair-save').listeners.click();
+  const call = a.calls.find(c => c.command === 'token_pair');
+  assert.equal(call.args.username, 'alice');
+  assert.equal(call.args.allowPlainHttp, true);
+  assert.equal(a.document.querySelector('#pair-value').value, '');
+  assert.match(a.document.querySelector('#message').textContent, /期限が切れています/);
+});
+
 test('the connection string field registers in one paste and is cleared', async () => {
   const a = await app({
     token_connect: () => ({

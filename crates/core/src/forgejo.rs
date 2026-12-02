@@ -761,6 +761,144 @@ impl ForgejoClient {
     }
 }
 
+/// The account `server/setup.sh pair` opens for one pairing and deletes
+/// right after (DESIGN §22 「合言葉でつなぐ」). Its password is the one-time
+/// passphrase, and it is a site admin only so that it may create a token
+/// for the owner account; it owns nothing.
+pub const PAIR_ACCOUNT: &str = "vcc-git-sync-pair";
+
+/// The admin account `server/compose.yaml` creates unless `.env` names
+/// another (`FORGEJO_ADMIN_USER`).
+pub const DEFAULT_OWNER: &str = "vcc";
+
+/// The scopes a paired token gets: the same as `server/scripts/init.sh`.
+pub const PAIR_SCOPES: [&str; 2] = ["write:repository", "write:user"];
+
+/// The passphrase as typed (`ABCDE-FGHJK`, any case, spaces or hyphens
+/// anywhere) in the form `setup.sh` sets as the password: ASCII letters and
+/// digits in upper case. `None` when anything else is left or the length is
+/// not 8 to 64.
+pub fn normalize_passphrase(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-')
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect();
+    (cleaned.chars().all(|ch| ch.is_ascii_alphanumeric()) && (8..=64).contains(&cleaned.len()))
+        .then_some(cleaned)
+}
+
+/// `vcc-git-sync-<pc name>`: the token name a pairing asks for, so the
+/// server's token list shows which PC holds which token. Characters other
+/// than ASCII letters, digits, `-`, `_` and `.` become `-`.
+pub fn pair_token_name(host: &str) -> String {
+    let mut name: String = host
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(60)
+        .collect();
+    name = name.trim_matches('-').to_string();
+    if name.is_empty() {
+        name.push_str("pc");
+    }
+    format!("vcc-git-sync-{name}")
+}
+
+const PASSPHRASE_REFUSED: &str = "合言葉が違うか、期限が切れています（401）。サーバーで setup.sh pair（Windows は setup.ps1 pair）をもう一度実行して、表示された新しい合言葉を入れてください。";
+
+/// An API error body from Forgejo carries the site's swagger URL.
+fn forgejo_error_body(body: &[u8]) -> bool {
+    root_url_from_error_body(body).is_some()
+}
+
+impl ForgejoClient {
+    /// Create an access token for `owner` named `name` (or `name-2`, … when
+    /// the name is taken) with [`PAIR_SCOPES`], signing in as this client's
+    /// secret: [`PAIR_ACCOUNT`] and the passphrase. Returns the name used
+    /// and the token as the owner's secret. Nothing is printed; errors name
+    /// neither the passphrase nor the token.
+    pub fn mint_pair_token(&self, owner: &str, name: &str) -> Result<(String, Secret)> {
+        #[derive(Deserialize)]
+        struct Created {
+            #[serde(default)]
+            sha1: String,
+        }
+        let owner = owner.trim();
+        if !segment_ok(owner) {
+            return Err(Error::message("ユーザー名に使えない文字があります"));
+        }
+        let url = self.url(&format!("users/{owner}/tokens"));
+        for attempt in 1..=20 {
+            let candidate = if attempt == 1 {
+                name.to_string()
+            } else {
+                format!("{name}-{attempt}")
+            };
+            let mut reply = self
+                .send(
+                    self.agent.post(&url),
+                    Some(serde_json::json!({ "name": candidate, "scopes": PAIR_SCOPES })),
+                )
+                .map_err(|err| match err {
+                    Error::Offline(text) => Error::Offline(format!(
+                        "サーバーに届きません。アドレス（http/https、ポート）と、サーバーが動いているかを確かめてください。{text}"
+                    )),
+                    other => other,
+                })?;
+            let taken = matches!(reply.status, 400 | 409 | 422)
+                && String::from_utf8_lossy(&reply.body).contains("used already");
+            if taken {
+                continue;
+            }
+            let result = match reply.status {
+                201 => match serde_json::from_slice::<Created>(&reply.body) {
+                    Ok(mut created) if !created.sha1.trim().is_empty() => {
+                        let secret = Secret::new(owner, created.sha1.trim());
+                        created.sha1.zeroize();
+                        Ok((candidate, secret))
+                    }
+                    _ => Err(Error::message(
+                        "サーバーの答えにトークンがありませんでした。この URL が Forgejo かを確かめてください。",
+                    )),
+                },
+                401 if forgejo_error_body(&reply.body) => Err(Error::message(PASSPHRASE_REFUSED)),
+                401 => Err(Error::message(format!(
+                    "サインインを断られました（401）。{PASSPHRASE_REFUSED} アドレスが Forgejo のものかも確かめてください。"
+                ))),
+                403 if String::from_utf8_lossy(&reply.body).contains("change your password") => {
+                    Err(Error::message(
+                        "サーバーの準備が途中です（403）。サーバーで setup.sh pair をもう一度実行してください。",
+                    ))
+                }
+                403 => Err(Error::message(format!(
+                    "サーバーが {owner} のトークンを作るのを断りました（403）。サーバーで setup.sh pair をもう一度実行してください。"
+                ))),
+                404 if forgejo_error_body(&reply.body) => Err(Error::message(format!(
+                    "ユーザー「{owner}」がサーバーにありません（404）。サーバーの setup.sh が表示したユーザー名を入れてください。"
+                ))),
+                status if (300..400).contains(&status) => Err(Error::message(format!(
+                    "サーバーが別の URL へ転送しました（{status}）。サーバーの setup.sh が表示したアドレスをそのまま入れてください（https:// かもしれません）。"
+                ))),
+                status => Err(Error::message(format!(
+                    "この URL に Forgejo の API が見つかりません（{status}）。サーバーの setup.sh が表示したアドレス（例: http://192.168.1.20:3000/）を入れてください。"
+                ))),
+            };
+            reply.body.zeroize();
+            return result;
+        }
+        Err(Error::message(format!(
+            "トークンの名前「{name}」が使用済みで、別の名前も空いていませんでした。サーバーのトークンを整理してください。"
+        )))
+    }
+}
+
 fn read_body(response: ureq::Response) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     response
@@ -1520,6 +1658,168 @@ mod tests {
             }
         });
         (base, log)
+    }
+
+    const PASSPHRASE: &str = "PQRSTUVWXY";
+
+    fn pair_client(base: &str) -> ForgejoClient {
+        ForgejoClient::new(base, Secret::new(PAIR_ACCOUNT, PASSPHRASE)).unwrap()
+    }
+
+    fn assert_no_secret(text: &str) {
+        for secret in [PASSPHRASE, "tok-PAIRED-SECRET-0001"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        // The Basic header is the passphrase in another form.
+        let basic = base64(format!("{PAIR_ACCOUNT}:{PASSPHRASE}").as_bytes());
+        assert!(!text.contains(&basic), "{text}");
+    }
+
+    #[test]
+    fn a_passphrase_is_read_as_typed_and_a_token_is_named_after_the_pc() {
+        assert_eq!(
+            normalize_passphrase(" abcde-fghjk \n").as_deref(),
+            Some("ABCDEFGHJK")
+        );
+        assert_eq!(
+            normalize_passphrase("ABCD EFGH").as_deref(),
+            Some("ABCDEFGH")
+        );
+        assert_eq!(normalize_passphrase("ABC-DEF"), None, "too short");
+        assert_eq!(normalize_passphrase("ABCDE-FGHJ!"), None);
+        assert_eq!(normalize_passphrase("ＡＢＣＤＥＦＧＨＪＫ"), None);
+        assert_eq!(pair_token_name("pc-a"), "vcc-git-sync-pc-a");
+        assert_eq!(pair_token_name(" My PC/2 "), "vcc-git-sync-My-PC-2");
+        assert_eq!(pair_token_name("ＰＣ"), "vcc-git-sync-pc");
+        assert_eq!(pair_token_name(""), "vcc-git-sync-pc");
+    }
+
+    #[test]
+    fn pairing_creates_a_token_for_the_owner_signed_in_as_the_pair_account() {
+        let (base, log) = serve(|line| {
+            if line.starts_with("POST /api/v1/users/alice/tokens ") {
+                (
+                    "201 Created",
+                    r#"{"id":5,"name":"vcc-git-sync-pc-a","sha1":"tok-PAIRED-SECRET-0001","token_last_eight":"ET-0001"}"#.to_string(),
+                )
+            } else {
+                ("500 Internal Server Error", "{}".to_string())
+            }
+        });
+        let (name, secret) = pair_client(&base)
+            .mint_pair_token("alice", "vcc-git-sync-pc-a")
+            .unwrap();
+        assert_eq!(name, "vcc-git-sync-pc-a");
+        assert_eq!(secret.username(), "alice");
+        assert_eq!(secret.password(), "tok-PAIRED-SECRET-0001");
+        assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{log:?}");
+        let basic = base64(format!("{PAIR_ACCOUNT}:{PASSPHRASE}").as_bytes());
+        assert!(log[0].contains(&format!("Basic {basic}")), "{}", log[0]);
+        assert!(
+            log[0].ends_with(
+                r#"{"name":"vcc-git-sync-pc-a","scopes":["write:repository","write:user"]}"#
+            ),
+            "{}",
+            log[0]
+        );
+    }
+
+    #[test]
+    fn pairing_takes_the_next_name_when_one_is_taken() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let (base, log) = serve_with_location(move |_line, _base| {
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                (
+                    "400 Bad Request",
+                    None,
+                    r#"{"message":"access token name has been used already","url":"http://192.168.1.20:3000/api/swagger"}"#.to_string(),
+                )
+            } else {
+                (
+                    "201 Created",
+                    None,
+                    r#"{"id":6,"sha1":"tok-PAIRED-SECRET-0001"}"#.to_string(),
+                )
+            }
+        });
+        let (name, _) = pair_client(&base)
+            .mint_pair_token("alice", "vcc-git-sync-pc-a")
+            .unwrap();
+        assert_eq!(name, "vcc-git-sync-pc-a-3");
+        let log = log.lock().unwrap();
+        assert!(
+            log[1].contains(r#""name":"vcc-git-sync-pc-a-2""#),
+            "{}",
+            log[1]
+        );
+    }
+
+    #[test]
+    fn a_wrong_passphrase_a_missing_user_and_a_stranger_are_told_apart() {
+        let (base, _) = serve(|line| {
+            if line.starts_with("POST /api/v1/users/alice/tokens ") {
+                (
+                    "401 Unauthorized",
+                    r#"{"message":"user's password is invalid PQRSTUVWXY","url":"http://192.168.1.20:3000/api/swagger"}"#.to_string(),
+                )
+            } else if line.starts_with("POST /api/v1/users/bob/tokens ") {
+                (
+                    "404 Not Found",
+                    r#"{"message":"user does not exist","url":"http://192.168.1.20:3000/api/swagger"}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", "<html>not here</html>".to_string())
+            }
+        });
+        let client = pair_client(&base);
+        let err = client
+            .mint_pair_token("alice", "vcc-git-sync-pc-a")
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("合言葉が違うか、期限が切れています"),
+            "{text}"
+        );
+        assert_no_secret(&text);
+        assert_no_secret(&format!("{err:?}"));
+        let text = client
+            .mint_pair_token("bob", "vcc-git-sync-pc-a")
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("「bob」がサーバーにありません"), "{text}");
+        let text = client
+            .mint_pair_token("carol", "vcc-git-sync-pc-a")
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("Forgejo の API が見つかりません"), "{text}");
+        assert!(client.mint_pair_token("../x", "n").is_err());
+    }
+
+    #[test]
+    fn an_unreachable_server_is_named_without_the_passphrase() {
+        // A port nothing listens on: bind, note it, and close it again.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let err = pair_client(&format!("http://127.0.0.1:{port}/"))
+            .mint_pair_token("alice", "vcc-git-sync-pc-a")
+            .unwrap_err();
+        assert!(matches!(err, Error::Offline(_)), "{err:?}");
+        assert!(err.to_string().contains("サーバーに届きません"), "{err}");
+        assert_no_secret(&err.to_string());
+        assert_no_secret(&format!("{err:?}"));
+        // The passphrase follows the same plain-http rule as a token.
+        let refused = ForgejoClient::new(
+            "http://forgejo.example.test:3000/",
+            Secret::new(PAIR_ACCOUNT, PASSPHRASE),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_no_secret(&refused);
     }
 
     const REPO: &str = r#"{"id":7,"name":"avatar","owner":{"login":"alice"},"clone_url":"https://h/alice/avatar.git","default_branch":"main","empty":false,"private":true,"updated_at":"t","size":3}"#;

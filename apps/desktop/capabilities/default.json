@@ -18,6 +18,7 @@
     "allow-token-register",
     "allow-token-forget",
     "allow-token-connect",
+    "allow-token-pair",
     "allow-token-connection-string",
     "allow-autostart-get",
     "allow-autostart-set",

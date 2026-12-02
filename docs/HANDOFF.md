@@ -44,14 +44,17 @@
 
 2026-12-02 に「接続の文字列」を足した。サーバーの初回起動（`docker compose logs init`）が、URL・ユーザー名・トークンをまとめた `vccsync1:` で始まる1行を出し、アプリはそれを貼り付けるだけで登録する（画面の「接続の文字列で登録」、CLI の `app connect`。3つの欄は「手で入れる場合」として残した）。登録済みの PC からは、ほかの PC 用に作り直せる（画面の「接続の文字列をコピー」、CLI の `app connection-string`）。判断の理由は `docs/DESIGN.md` §22 の「追記（2026-12-02）接続の文字列」。
 
+同じ日に「合言葉でつなぐ」を足した。サーバーのマシンでは `server/setup.sh`（Windows は `setup.ps1`）を1回実行するだけ（アドレスを選び、`.env` を書き、起動し、初期設定を待つ）。PC を足すときは `setup.sh pair` が表示する「サーバーのアドレス」と10文字の「合言葉」（1回だけ・10 分）を、画面の「サーバーのアドレスと合言葉で登録」か CLI の `app pair` に入れる。その PC 専用のトークン（`vcc-git-sync-<PC 名>`）ができて資格情報ストアに入る。合言葉は、その間だけ作る一時的な管理者アカウントのパスワードで、`vcc` のパスワードは変えない（ブラウザ用は `setup.sh password` で作り直す）。試した結果は `docs/SERVER-RESULTS.md` の「`setup.sh`・`setup.ps1` と合言葉でつなぐ確認」、判断の理由は `docs/DESIGN.md` §22 の「追記（2026-12-02）合言葉でつなぐ」。
+
 判断の理由は `docs/DESIGN.md` §22 の「追記（2026-12-01）」と「追記（2026-12-02）」の各節。
 
 ## できること
 
 | 何を | どうやって | 確かめた範囲 |
 |---|---|---|
-| サーバーを立てる | `server/` で `.env` を作って `docker compose up -d`。管理者とアプリ用のトークンが自動でできる。バックアップと戻しのスクリプトつき | Windows の Docker で、同じ PC の中から |
-| サーバーにつなぐ | `docker compose logs init` の接続の文字列（`vccsync1:…`）を、画面の「接続の文字列で登録」か CLI の `app connect`（標準入力か `--from-env`）に渡す。ほかの PC 用には「接続の文字列をコピー」／`app connection-string` | CLI で、Docker の試験用サーバー（同じ PC、`127.0.0.1`）に登録し、`ROOT_URL` の一致まで（2026-12-02）。画面からは未確認 |
+| サーバーを立てる | `server/` で `sh setup.sh`（Windows は `setup.ps1`）。アドレスを選ぶと `.env` を書いて起動し、1台目をつなぐ合言葉を出す。手で `.env` を作って `docker compose up -d` も今までどおり。バックアップと戻しのスクリプトつき | Windows の Docker で、同じ PC の中から（`setup.sh` は Git Bash、`setup.ps1` は PowerShell 5.1。2026-12-02） |
+| サーバーにつなぐ（合言葉） | サーバーで `setup.sh pair` → 表示されたアドレスと合言葉を、画面の「サーバーのアドレスと合言葉で登録」か CLI の `app pair --server <URL>`（合言葉は標準入力か `--from-env`）に入れる。PC ごとに別のトークンができる | CLI で、Docker の試験用サーバー（同じ PC、`127.0.0.1`）に3台分つなぎ、`ROOT_URL` の一致、使用後・時間切れ・Ctrl+C で合言葉が使えなくなることまで（2026-12-02）。画面からは未確認 |
+| サーバーにつなぐ（接続の文字列） | `docker compose logs init` の接続の文字列（`vccsync1:…`）を、画面の「接続の文字列で登録」か CLI の `app connect`（標準入力か `--from-env`）に渡す。ほかの PC 用には「接続の文字列をコピー」／`app connection-string` | CLI で、Docker の試験用サーバー（同じ PC、`127.0.0.1`）に登録し、`ROOT_URL` の一致まで（2026-12-02）。画面からは未確認 |
 | 本物のプロジェクトで同期を始める | 画面の「この場所で同期を始める…」、CLI の `app plan --in-place` → `app start --in-place`。足すのは `.git/`・`.gitignore`・`.gitattributes`・`.vcc-git-sync/project.json` だけ。サーバーで改名済みの古い名前でも作り直せる | CLI で本物のプロジェクト1つ、改名後の再取り込みは Docker の試験サーバーで CLI（画面での実行は未確認） |
 | コピーを作って取り込む・試験用のサンドボックス | 画面、CLI の `sandbox-copy` など | 自動テスト、以前の実機確認 |
 | 2台目で受け取る | 画面の「サーバーにあります」、CLI の `app server-list` → `app clone --repo <owner/name> --dest <新しいフォルダ>`。LFS と VPM の復元、`main` の保護の確認まで | CLI で Windows・macOS とも（画面は未確認） |
@@ -99,7 +102,7 @@
 - **本物の Unity での「同期して Unity を起動」と、同期途中で開いたときの復帰**（`docs/LAUNCH-RECOVER-RESULTS.md`）。
 - **戻す操作の残り**：LFS の中身が変わる時点への戻し方は本物では試していない（足したのはテキスト2ファイル）。`Packages/vpm-manifest.json` が変わる時点への戻し、大きなプロジェクトでの所要時間（`docs/RESTORE-RESULTS.md`）。
 - **接続の文字列を画面から貼り付けて登録すること、コピーのボタン**（自動テストだけ。実機の画面では未確認）。
-- **`server/` の構成を macOS・Linux・NAS で立てること、別の PC からつなぐこと**（Windows の Docker で、同じ PC の中からは確かめた。`docs/SERVER-RESULTS.md` の「未確認」）。
+- **`server/` の構成を macOS・Linux・NAS で立てること、別の PC からつなぐこと**（Windows の Docker で、同じ PC の中からは確かめた。`docs/SERVER-RESULTS.md` の「未確認」）。`setup.sh` を本物の Linux・macOS・NAS で動かすこと、Tailscale のアドレスで別の PC から合言葉でつなぐこと、`setup.ps1` での Ctrl+C、画面の「合言葉で登録」も未確認。
 - **VRCLibMan と `crates/core` を実際に1つにまとめてビルドすること**（`docs/VRCLIBMAN-INTEGRATION.md` §6）。
 - 設計書の M3 完了条件のうち、2台の実機での T3（競合）と T12（同期中の Unity 起動）。
 - macOS で：Finder から起動した `.app` での同期、再ログインでの自動起動、通知のアイコン、「git-lfs が見つかりません」の表示。

@@ -18,6 +18,7 @@ fn main() {
             "token_register",
             "token_forget",
             "token_connect",
+            "token_pair",
             "token_connection_string",
             "autostart_get",
             "autostart_set",

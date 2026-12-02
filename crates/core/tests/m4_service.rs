@@ -697,3 +697,192 @@ fn a_connection_string_registers_like_the_three_fields_and_can_be_made_again() {
     assert_eq!(state.transport, "allowed-http");
     assert!(state.plain_http_allowed);
 }
+
+/// One-request-per-connection HTTP stand-in for the token API: answers with
+/// `reply(authorization, request line)`. Returns the base URL and the
+/// requests it saw.
+fn serve_tokens(
+    reply: fn(&str, &str) -> (&'static str, String),
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut length = 0usize;
+            let mut authorization = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                if lower.starts_with("authorization:") {
+                    authorization = line["authorization:".len()..].trim().to_string();
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            head.push_str(&String::from_utf8_lossy(&body));
+            let first = head.lines().next().unwrap_or("").to_string();
+            seen.lock().unwrap().push(head);
+            let (status, text) = reply(&authorization, &first);
+            let mut out = stream;
+            let _ = write!(
+                out,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (base, log)
+}
+
+/// The server address and the one-time passphrase from `setup.sh pair`
+/// make this PC's own token, which then registers through the same path as
+/// the three fields (same check, same store, same plain-http rules). The
+/// passphrase is never kept, printed or put in an error.
+#[test]
+fn a_passphrase_makes_this_pcs_own_token_and_registers_it_like_the_fields() {
+    use vcc_git_sync::credentials::CredentialStore;
+    use vcc_git_sync::forgejo::AccessReport;
+    const PASSPHRASE: &str = "PQRSTUVWXY";
+    const TOKEN: &str = "tok-PAIRED-SECRET-0001";
+    let tmp = Temp::new();
+    let server = Arc::new(FakeServer::new(&tmp.path.join("server")));
+    let vault = tmp.path.join("vault.txt").display().to_string();
+    let vault = vault.replace('\\', "/");
+    let gitconfig = tmp.path.join("gitconfig");
+    fs::write(
+        &gitconfig,
+        format!(
+            "[credential]\n\thelper = \"!f() {{ case $1 in store) cat > '{vault}' ;; get) cat >/dev/null; test -f '{vault}' && cat '{vault}' ;; erase) cat >/dev/null; rm -f '{vault}' ;; esac; }}; f\"\n"
+        ),
+    )
+    .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let (pc, _) = pc(&tmp.path, "pc", &server);
+    let pc = pc
+        .with_credentials(CredentialStore {
+            config_file: Some(gitconfig),
+        })
+        .with_access_checker(Arc::new(move |base, user, token, allowed| {
+            log.lock()
+                .unwrap()
+                .push(format!("{base} {user} {token} {}", allowed.len()));
+            AccessReport {
+                reachable: true,
+                token_valid: Some(true),
+                can_read_repository: Some(true),
+                can_write_repository: Some(true),
+                can_create_repository: Some(true),
+                root_url_status: RootUrlStatus::Ok,
+                server_root_url: Some(base.to_string()),
+                ..AccessReport::default()
+            }
+        }));
+    // "vcc-git-sync-pair:PQRSTUVWXY" in Base64.
+    let (base, requests) = serve_tokens(|authorization, line| {
+        if authorization != "Basic dmNjLWdpdC1zeW5jLXBhaXI6UFFSU1RVVldYWQ==" {
+            (
+                "401 Unauthorized",
+                r#"{"message":"user's password is invalid","url":"http://127.0.0.1/api/swagger"}"#
+                    .to_string(),
+            )
+        } else if line.starts_with("POST /api/v1/users/vcc/tokens ") {
+            (
+                "201 Created",
+                format!(r#"{{"id":9,"name":"x","sha1":"{TOKEN}"}}"#),
+            )
+        } else {
+            ("404 Not Found", "{}".to_string())
+        }
+    });
+    let saved = pc.settings();
+    let assert_clean = |text: &str| {
+        assert!(!text.contains(PASSPHRASE), "{text}");
+        assert!(!text.contains("PQRST-UVWXY"), "{text}");
+        assert!(!text.contains(TOKEN), "{text}");
+    };
+
+    // A public plain-http server is refused before anything is sent.
+    let err = pc
+        .pair("http://forgejo.example.test/", None, PASSPHRASE, false)
+        .unwrap_err();
+    assert_clean(&err.to_string());
+    assert_clean(&format!("{err:?}"));
+    // Not a passphrase: refused before anything is sent.
+    let err = pc
+        .pair(&base, None, "pqrst!", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("合言葉の形"), "{err}");
+    assert!(requests.lock().unwrap().is_empty());
+
+    // A wrong or expired passphrase: nothing stored.
+    let err = pc.pair(&base, None, "ABCDE-FGHJK", false).unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("合言葉が違うか、期限が切れています"),
+        "{text}"
+    );
+    assert!(!text.contains("ABCDEFGHJK"), "{text}");
+    assert!(!format!("{err:?}").contains("ABCDEFGHJK"));
+    assert_eq!(pc.settings(), saved, "nothing saved");
+    assert!(seen.lock().unwrap().is_empty(), "no token to check");
+
+    // Typed in lower case with the hyphen: the default owner `vcc` gets a
+    // token named after this PC, registered like the three fields.
+    let outcome = pc.pair(&base, None, " pqrst-uvwxy\n", false).unwrap();
+    assert!(
+        outcome.token_name.starts_with("vcc-git-sync-"),
+        "{outcome:?}"
+    );
+    let state = &outcome.state;
+    assert!(state.registered, "{state:?}");
+    assert_eq!(state.server_url, base);
+    assert_eq!(state.username, "vcc");
+    assert_eq!(state.transport, "lan-http");
+    assert!(state.check.as_ref().unwrap().ok());
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [format!("{base} vcc {TOKEN} 0")],
+        "the minted token is checked as a token"
+    );
+    let posts = requests.lock().unwrap();
+    let last = posts.last().unwrap();
+    assert!(
+        last.contains(r#""scopes":["write:repository","write:user"]"#),
+        "{last}"
+    );
+    drop(posts);
+    // The token is in the store, the passphrase nowhere.
+    let stored = fs::read_to_string(tmp.path.join("vault.txt")).unwrap();
+    assert!(stored.contains(TOKEN));
+    assert!(!stored.contains(PASSPHRASE));
+    let settings = fs::read_to_string(
+        pc.registry_options()
+            .config_path
+            .with_file_name("settings.json"),
+    )
+    .unwrap();
+    assert_clean(&settings);
+    assert_clean(&serde_json::to_string(&outcome).unwrap());
+    assert_clean(&format!("{outcome:?}"));
+
+    // Another owner name is passed through.
+    let err = pc
+        .pair(&base, Some(" alice "), PASSPHRASE, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Forgejo の API が見つかりません"), "{err}");
+}

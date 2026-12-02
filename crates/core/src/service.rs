@@ -39,8 +39,12 @@ use crate::connection::ConnectionString;
 use crate::credentials::CredentialStore;
 use crate::engine::{Engine, EngineOptions, EngineReport, RecoverChoice, PACKAGES_UNREADABLE};
 use crate::error::{Error, Result};
-use crate::forgejo::{same_remote, server_base, AccessReport, ForgejoClient, Secret, ServerApi};
+use crate::forgejo::{
+    normalize_passphrase, pair_token_name, same_remote, server_base, AccessReport, ForgejoClient,
+    Secret, ServerApi, DEFAULT_OWNER, PAIR_ACCOUNT,
+};
 use crate::git_ops::{unity_lockfile_present, UnityProbe};
+use crate::identity::default_host;
 use crate::identity::identity_for;
 use crate::onboard::{
     self, check_new_folder, clone_project_with, copy_for_onboarding, list_server_projects,
@@ -143,6 +147,15 @@ pub struct TokenState {
     pub plain_http_allowed: bool,
     /// What the registration found out (only in the answer to a register).
     pub check: Option<AccessReport>,
+}
+
+/// What [`AppService::pair`] did: the state after registering, and the name
+/// of the token it created on the server (not secret).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PairOutcome {
+    #[serde(flatten)]
+    pub state: TokenState,
+    pub token_name: String,
 }
 
 pub struct AppService {
@@ -577,6 +590,48 @@ impl AppService {
             parsed.token(),
             allow_plain_http,
         )
+    }
+
+    /// Register with the server address and the one-time passphrase that
+    /// `server/setup.sh pair` shows (DESIGN §22 「合言葉でつなぐ」).
+    ///
+    /// The passphrase is the password of [`PAIR_ACCOUNT`] for a few minutes.
+    /// It is sent once, under the same plain-http rules as a token (checked
+    /// before anything is sent), to create this PC's own token for
+    /// `username` (default [`DEFAULT_OWNER`]) named after the PC. That token
+    /// then goes through [`Self::token_register_with`] unchanged: the same
+    /// store, access check, `ROOT_URL` report and plain-http rules. The
+    /// passphrase is not kept.
+    pub fn pair(
+        &self,
+        server_url: &str,
+        username: Option<&str>,
+        passphrase: &str,
+        allow_plain_http: bool,
+    ) -> Result<PairOutcome> {
+        let (base, allowed, _) = self.checked_server(server_url, allow_plain_http)?;
+        let owner = username
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_OWNER);
+        let passphrase = normalize_passphrase(passphrase).ok_or_else(|| {
+            Error::message(
+                "合言葉の形が違います。サーバーの setup.sh が表示した、英字と数字の合言葉（例: ABCDE-FGHJK）を入れてください。",
+            )
+        })?;
+        let client =
+            ForgejoClient::new_allowing(&base, Secret::new(PAIR_ACCOUNT, passphrase), &allowed)?;
+        let (token_name, secret) =
+            client.mint_pair_token(owner, &pair_token_name(&default_host()))?;
+        drop(client);
+        let state = self
+            .token_register_with(&base, owner, secret.password(), allow_plain_http)
+            .map_err(|err| {
+                Error::message(format!(
+                    "{err}（サーバーにはトークン「{token_name}」ができています。サーバーの設定 → アプリケーション から消せます）"
+                ))
+            })?;
+        Ok(PairOutcome { state, token_name })
     }
 
     /// A connection string for a server whose token is registered on this
