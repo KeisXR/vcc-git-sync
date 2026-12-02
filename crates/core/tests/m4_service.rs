@@ -886,3 +886,58 @@ fn a_passphrase_makes_this_pcs_own_token_and_registers_it_like_the_fields() {
         .to_string();
     assert!(err.contains("Forgejo の API が見つかりません"), "{err}");
 }
+
+/// A credential helper that cannot keep the token (plain-text `store`, or
+/// none at all) is refused before the passphrase is sent: the server gets
+/// no request, so no unused token is left there and the passphrase can
+/// still be used once the helper is fixed.
+#[test]
+fn a_refused_credential_helper_stops_pairing_before_the_server_is_asked() {
+    use vcc_git_sync::credentials::CredentialStore;
+    const PASSPHRASE: &str = "PQRSTUVWXY";
+    let tmp = Temp::new();
+    let server = Arc::new(FakeServer::new(&tmp.path.join("server")));
+    let (base, requests) = serve_tokens(|_, line| {
+        if line.starts_with("POST /api/v1/users/vcc/tokens ") {
+            (
+                "201 Created",
+                r#"{"id":9,"name":"x","sha1":"tok-UNUSED-SECRET-0001"}"#.to_string(),
+            )
+        } else {
+            ("404 Not Found", "{}".to_string())
+        }
+    });
+    let store_file = tmp.path.join("plain.txt").display().to_string();
+    let store_file = store_file.replace('\\', "/");
+    for (name, config) in [
+        (
+            "store",
+            format!("[credential]\n\thelper = store --file '{store_file}'\n"),
+        ),
+        ("none", String::new()),
+    ] {
+        let gitconfig = tmp.path.join(format!("gitconfig-{name}"));
+        fs::write(&gitconfig, config).unwrap();
+        let (pc, _) = pc(&tmp.path, &format!("pc-{name}"), &server);
+        let pc = pc.with_credentials(CredentialStore {
+            config_file: Some(gitconfig),
+        });
+        let saved = pc.settings();
+        let err = pc
+            .pair(&base, None, PASSPHRASE, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("トークンは保存しませんでした"),
+            "{name}: {err}"
+        );
+        assert!(!err.contains("サーバーにはトークン"), "{name}: {err}");
+        assert!(!err.contains(PASSPHRASE), "{name}: {err}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "{name}: no request reaches the server"
+        );
+        assert_eq!(pc.settings(), saved, "{name}: nothing saved");
+        assert!(!tmp.path.join("plain.txt").exists(), "{name}");
+    }
+}
