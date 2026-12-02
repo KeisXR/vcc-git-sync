@@ -229,6 +229,51 @@ Content-Type: application/json
 | 同上 | `app server-list`（フル権限トークン） | 食い違いの注意は出ない |
 | 同上 | `cargo test -p vcc-git-sync --test m4_forgejo`（フル権限・`write:repository` のみの両方で `check_access` の `root_url_status == Ok` を検証） | 合格（約17秒） |
 
+## `setup.sh`・`setup.ps1` と合言葉でつなぐ確認（2026-12-02 追記）
+
+この PC（Windows）の Docker に、`server/` の一時コピーから試験用のサーバーを立てて確かめた（`COMPOSE_PROJECT_NAME=vcc-pair-check`、`FORGEJO_HTTP_PORT=3918`、`FORGEJO_BIND=127.0.0.1`、Forgejo 15.0.12）。`setup.sh` は Git Bash の `sh` で、`setup.ps1` は Windows PowerShell 5.1 で、画面なし（`--root-url http://127.0.0.1:3918 --yes`、`-RootUrl … -Yes`）で動かした。つなぐ側は CLI の `app pair --from-env`。PC ごとに設定（`VCC_GIT_SYNC_CONFIG`）を一時フォルダに分け、資格情報は `GIT_CONFIG_GLOBAL` で一時フォルダのファイルに保存する helper を使い（`GIT_CONFIG_NOSYSTEM=1`）、OS の資格情報ストアには触れていない。PC の名前は `VCC_GIT_SYNC_HOST`（`pc-a` など）で決めた。終わったら `docker compose -p vcc-pair-check down -v` で片付けた。
+
+まず仕組みの前提を、同じ版の別の試験用サーバーで確かめた：
+
+| 確かめたこと | 結果 |
+|---|---|
+| サイト管理者が、Basic 認証（パスワード）で別のユーザー（`vcc`）のトークンを作れるか | 201。できたトークンは `vcc` のもの |
+| 同じ名前のトークンをもう一度 | 400 `access token name has been used already` |
+| 違うパスワード | 401（Forgejo の形の JSON） |
+| `admin user change-password` の既定 | 「パスワードを変える必要あり」が付き、API は 403 `You must change your password`。`--must-change-password=false` なら通る |
+| 作ったアカウントを消したとき | そのアカウントが作った `vcc` のトークンは残る |
+| パスワードの最短の長さ | 8 文字（7 文字は断られる） |
+| イメージの中の `sqlite3`・`curl` | どちらもある |
+
+`setup.sh`（Git Bash の `sh`）：
+
+| 操作 | 結果 |
+|---|---|
+| 初回（`.env` に `FORGEJO_ROOT_URL` なし） | `.env` に `FORGEJO_ROOT_URL=http://127.0.0.1:3918/` を足し（ほかの行はそのまま）、起動、`init` を待って、アドレスと合言葉を表示 |
+| その合言葉で `app pair`（小文字で入力） | 登録済み、トークン `vcc-git-sync-pc-a`、`root_url_status: ok`、権限はすべてあり。スクリプトは「つながりました（…pc-a）」と出して終了コード 0 |
+| 使った後の合言葉 | 401。一時アカウントは消えている |
+| `pair --timeout 15` で使わずに待つ | 待っている間は合言葉が通り（200）、時間が来ると「時間が来たので…」と出て終了コード 2、その後は 401 |
+| `pair` を動かして SIGINT（Ctrl+C と同じ） | 終了コード 130、その後は 401、一時アカウントは消えている |
+| もう一度 `setup.sh`（設定済みのサーバー） | `.env` はそのまま、新しい合言葉（前と違う）。`pc-b` でつないで `vcc-git-sync-pc-b` ができた。`pc-a` のトークンもそのまま使える |
+| 同じ PC 名でもう一度 | `vcc-git-sync-pc-a-2` になった |
+| `setup.sh password` | 20 文字の新しいパスワードを表示し、それで `vcc` の Basic 認証が通った |
+| `docker compose logs init` | `Connection :` の行はこれまでどおりある |
+| アドレスの選択（入力なし・番号の間違い・`forgejo.example.test` と入力） | 入力なしと番号の間違いは理由を出して止まる。名前を入れると `http://forgejo.example.test:3919/` のようにポートを足して `.env` に書く |
+
+`setup.ps1`（Windows PowerShell 5.1）：
+
+| 操作 | 結果 |
+|---|---|
+| 初回（新しいボリューム） | `setup.sh` と同じ。`app pair` で `vcc-git-sync-pc-a`、`root_url_status: ok`、使った後は 401 |
+| `setup.ps1 pair` を2回目 | 合言葉は前と違い、`pc-b` でつないで `vcc-git-sync-pc-b`。両方のトークンが使える |
+| `-Timeout 6`・`-Timeout 12` で使わずに待つ | 終了コード 2、その後は 401 |
+| `setup.ps1 password` | 新しいパスワードで Basic 認証が通った |
+| もう一度 `setup.ps1 -Yes`（設定済み） | `.env` は変わらない |
+
+見つけて直したこと：`setup.ps1` で、ときどき一時アカウントに合言葉を設定できなかった。.NET Framework の子プロセスの標準入力が、コンソールの文字コードが UTF-8 のとき BOM から始まり、`curl -K -` が1行目を読めなかったため。コンテナの中で BOM のバイトを落としてから渡すようにし、入力の文字コードを BOM つきの UTF-8 にした場合となしの場合の両方で通ることを確かめた。
+
+未確認：Linux・macOS・NAS の本物のホストでの `setup.sh`。別の PC から LAN や Tailscale のアドレスでつなぐこと（この PC の Tailscale の名前とアドレスが候補に出ることだけは見た）。`setup.ps1` での Ctrl+C（同じ `finally` を通る時間切れは確かめた）。アプリの画面からの「合言葉で登録」（自動テストだけ）。
+
 ## 未確認
 
 - **アプリの画面からの接続**: デスクトップアプリの画面そのものを操作して、トークンを登録し、この HTTP のサーバーと同期すること。画面の下の処理（`AppService::token_register_with`）は自動テストで、GCM が HTTP のサーバーに資格情報を渡すことは上の「Git Credential Manager と HTTP」で確かめたが、画面を通した一続きの操作はしていない。

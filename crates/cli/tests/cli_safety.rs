@@ -1848,3 +1848,148 @@ fn app_connect_reads_the_string_from_stdin_or_env_and_connection_string_makes_it
     let made = value["connection_string"].as_str().unwrap();
     assert_eq!(ConnectionString::parse(made).unwrap(), again);
 }
+
+/// `app pair` takes the server address as an argument and the passphrase
+/// only from stdin or an environment variable. A public plain-http server
+/// is refused before the passphrase is read, an unreachable server is named
+/// without repeating the passphrase, and nothing is stored. The server is a
+/// closed local port, so nothing is contacted.
+#[test]
+fn app_pair_reads_the_passphrase_from_stdin_or_env_and_stores_nothing_on_failure() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = Temp::new();
+    let config = tmp.path.join("cfg").join("config.toml");
+    let root = tmp.path.join("vcc");
+    fs::create_dir_all(&root).unwrap();
+    let vault = tmp
+        .path
+        .join("vault.txt")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let gitconfig = tmp.path.join("gitconfig");
+    fs::write(
+        &gitconfig,
+        format!(
+            "[credential]\n\thelper = \"!f() {{ case $1 in store) cat > '{vault}' ;; get) cat >/dev/null; test -f '{vault}' && cat '{vault}' ;; erase) cat >/dev/null; rm -f '{vault}' ;; esac; }}; f\"\n"
+        ),
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let passphrase = "PQRST-UVWXY";
+
+    let config_s = config.display().to_string();
+    let root_s = root.display().to_string();
+    let app = |args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]| {
+        let mut cmd = Command::new(bin());
+        cmd.args(["app", "--config", &config_s, "--root", &root_s])
+            .args(args)
+            .env("VCC_GIT_SYNC_CONFIG", &config_s)
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().expect("vcc-git-sync binary");
+        let mut input = child.stdin.take().unwrap();
+        if let Some(stdin) = stdin {
+            input.write_all(stdin.as_bytes()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let clean = |text: &str| !text.contains("PQRST") && !text.contains("UVWXY");
+
+    // Not accepted as an argument (clap names the stray argument; it was
+    // already on the command line, so the shell history has it anyway).
+    let (ok, _, err) = app(&["pair", "--server", &url, passphrase], None, &[]);
+    assert!(!ok);
+    assert!(err.contains("unexpected argument"), "{err}");
+    assert!(!fs::metadata(&vault).is_ok_and(|m| m.len() > 0));
+    // Empty stdin and an unset variable: clear refusals.
+    let (ok, _, err) = app(&["pair", "--server", &url], Some(""), &[]);
+    assert!(!ok);
+    assert!(err.contains("合言葉がありません"), "{err}");
+    let (ok, _, err) = app(
+        &[
+            "pair",
+            "--server",
+            &url,
+            "--from-env",
+            "VCC_GIT_SYNC_TEST_UNSET_PAIR_7Q",
+        ],
+        None,
+        &[],
+    );
+    assert!(!ok);
+    assert!(err.contains("設定されていません"), "{err}");
+    // A public plain-http server: refused before the passphrase is read
+    // (the variable is not even set).
+    let (ok, _, err) = app(
+        &[
+            "pair",
+            "--server",
+            "http://forgejo.example.test:3000/",
+            "--from-env",
+            "VCC_GIT_SYNC_TEST_UNSET_PAIR_7Q",
+        ],
+        None,
+        &[],
+    );
+    assert!(!ok);
+    assert!(err.contains("https://"), "{err}");
+    assert!(!err.contains("設定されていません"), "{err}");
+    // `--allow-plain-http` must name the same server.
+    let (ok, _, err) = app(
+        &[
+            "pair",
+            "--server",
+            &url,
+            "--allow-plain-http",
+            "http://other.example.test:3000/",
+        ],
+        Some(passphrase),
+        &[],
+    );
+    assert!(!ok);
+    assert!(err.contains("違います"), "{err}");
+    // An unreachable server, from stdin and from the environment.
+    let (ok, out, err) = app(&["pair", "--server", &url], Some(passphrase), &[]);
+    assert!(!ok);
+    assert!(err.contains("サーバーに届きません"), "{err}");
+    assert!(clean(&out) && clean(&err), "{out}\n{err}");
+    let (ok, out, err) = app(
+        &[
+            "pair",
+            "--server",
+            &url,
+            "--from-env",
+            "VCC_GIT_SYNC_TEST_PAIR",
+            "--json",
+        ],
+        None,
+        &[("VCC_GIT_SYNC_TEST_PAIR", passphrase)],
+    );
+    assert!(!ok);
+    assert!(err.contains("サーバーに届きません"), "{err}");
+    assert!(clean(&out) && clean(&err), "{out}\n{err}");
+    // Nothing stored anywhere.
+    assert!(!fs::metadata(&vault).is_ok_and(|m| m.len() > 0));
+    assert!(!config.with_file_name("settings.json").exists());
+}

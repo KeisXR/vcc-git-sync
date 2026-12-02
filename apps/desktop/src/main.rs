@@ -32,8 +32,8 @@ use vcc_git_sync::registry::{
     MutationReport, RegistryReport,
 };
 use vcc_git_sync::service::{
-    spawn_off_retry_loop, tray_menu_line, AppService, CloneOutcome, LaunchOutcome, PlanView,
-    RecoverView, ServerView, StoredNotice, SwitchOffReport, SwitchOnReport, TokenState,
+    spawn_off_retry_loop, tray_menu_line, AppService, CloneOutcome, LaunchOutcome, PairOutcome,
+    PlanView, RecoverView, ServerView, StoredNotice, SwitchOffReport, SwitchOnReport, TokenState,
 };
 
 mod notifications;
@@ -172,6 +172,7 @@ fn main() {
             token_register,
             token_forget,
             token_connect,
+            token_pair,
             token_connection_string,
             autostart_get,
             autostart_set,
@@ -560,6 +561,31 @@ async fn token_connect(
     blocking(move || {
         service
             .connect_with(&connection, allow_plain_http.unwrap_or(false))
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+/// The server address and the one-time passphrase from the server's
+/// `setup.sh pair`. This PC gets its own token, registered through the same
+/// path as [`token_register`]; the passphrase is dropped afterwards.
+#[tauri::command]
+async fn token_pair(
+    service: State<'_, Arc<AppService>>,
+    server_url: String,
+    username: Option<String>,
+    passphrase: String,
+    allow_plain_http: Option<bool>,
+) -> Result<PairOutcome, String> {
+    let service = service.inner().clone();
+    blocking(move || {
+        service
+            .pair(
+                &server_url,
+                username.as_deref(),
+                &passphrase,
+                allow_plain_http.unwrap_or(false),
+            )
             .map_err(|err| err.to_string())
     })
     .await

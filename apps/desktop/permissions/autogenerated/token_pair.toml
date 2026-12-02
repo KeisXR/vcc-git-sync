@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-token-pair"
+description = "Enables the token_pair command without any pre-configured scope."
+commands.allow = ["token_pair"]
+
+[[permission]]
+identifier = "deny-token-pair"
+description = "Denies the token_pair command without any pre-configured scope."
+commands.deny = ["token_pair"]

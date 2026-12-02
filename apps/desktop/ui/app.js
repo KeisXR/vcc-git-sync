@@ -462,6 +462,8 @@ function renderToken(state) {
   document.querySelector("#token-user").value = state.username || "";
   document.querySelector("#token-value").value = "";
   document.querySelector("#connect-value").value = "";
+  document.querySelector("#pair-value").value = "";
+  if (state.server_url) document.querySelector("#pair-url").value = state.server_url;
   document.querySelector("#token-allow-http").checked = Boolean(state.plain_http_allowed);
   const text = state.registered
     ? "登録済みです（トークン自体は表示しません）。"
@@ -547,6 +549,30 @@ document.querySelector("#token-save").addEventListener("click", async () => {
       ? "トークンを OS の資格情報ストアに登録しましたが、直すところがあります（下の「アクセストークン」の欄）。"
       : "トークンを OS の資格情報ストアに登録しました。")
       + (state.unencrypted_note ? ` ${state.unencrypted_note}` : "");
+  } catch (error) {
+    field.value = "";
+    showError(error);
+  }
+});
+// The server address and the one-time passphrase that the server's
+// setup.sh shows. The backend makes this PC's own token; the passphrase
+// field is cleared whether it worked or not.
+document.querySelector("#pair-save").addEventListener("click", async () => {
+  const field = document.querySelector("#pair-value");
+  const user = document.querySelector("#pair-user").value.trim();
+  try {
+    const outcome = await tauriInvoke("token_pair", {
+      serverUrl: document.querySelector("#pair-url").value.trim(),
+      username: user || null,
+      passphrase: field.value,
+      allowPlainHttp: document.querySelector("#token-allow-http").checked,
+    });
+    renderToken(outcome);
+    const problems = (outcome.check && outcome.check.problems) || [];
+    message.textContent = (problems.length
+      ? `この PC のトークン「${outcome.token_name}」を登録しましたが、直すところがあります（下の「アクセストークン」の欄）。`
+      : `この PC のトークン「${outcome.token_name}」を登録しました。合言葉はもう要りません。`)
+      + (outcome.unencrypted_note ? ` ${outcome.unencrypted_note}` : "");
   } catch (error) {
     field.value = "";
     showError(error);
