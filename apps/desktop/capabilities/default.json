@@ -17,6 +17,8 @@
     "allow-token-state",
     "allow-token-register",
     "allow-token-forget",
+    "allow-token-connect",
+    "allow-token-connection-string",
     "allow-autostart-get",
     "allow-autostart-set",
     "allow-settings-get",

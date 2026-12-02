@@ -2,7 +2,7 @@
 #
 #   cp .env.example .env      # set FORGEJO_ROOT_URL at least
 #   docker compose up -d
-#   docker compose logs init  # admin password and app token, shown once
+#   docker compose logs init  # admin password and connection string, shown once
 #
 # - One HTTP port, no SSH. Meant for a home LAN or a VPN. To expose it
 #   beyond that, put HTTPS in front (README "外へ出すとき").
@@ -11,7 +11,8 @@
 # - `prepare` runs before Forgejo and writes a random SECRET_KEY into the
 #   volume the first time.
 # - `init` runs after Forgejo is healthy, creates the admin user and an
-#   access token for the app the first time only, then exits. A marker
+#   access token for the app the first time only, prints them (the token
+#   inside a connection string for the app), then exits. A marker
 #   file in the volume keeps it from running twice.
 # - `backup` and `restore` only run when called:
 #     docker compose run --rm backup      (stop forgejo first, README)

@@ -35,6 +35,7 @@ use crate::autosync::{
     SyncNotice,
 };
 use crate::conflict::{self, Choice, ConflictView};
+use crate::connection::ConnectionString;
 use crate::credentials::CredentialStore;
 use crate::engine::{Engine, EngineOptions, EngineReport, RecoverChoice, PACKAGES_UNREADABLE};
 use crate::error::{Error, Result};
@@ -556,6 +557,74 @@ impl AppService {
         let mut state = self.token_state();
         state.check = Some(check);
         Ok(state)
+    }
+
+    /// Register from a pasted connection string (`vccsync1:…`, see
+    /// [`crate::connection`]): the URL, user name and token in it go
+    /// through [`Self::token_register_with`] unchanged, so the same store,
+    /// access check, `ROOT_URL` report and plain-http rules apply.
+    pub fn connect(&self, connection: &str) -> Result<TokenState> {
+        self.connect_with(connection, false)
+    }
+
+    /// [`Self::connect`] with the plain-http allowance of
+    /// [`Self::token_register_with`] for the server in the string.
+    pub fn connect_with(&self, connection: &str, allow_plain_http: bool) -> Result<TokenState> {
+        let parsed = ConnectionString::parse(connection)?;
+        self.token_register_with(
+            parsed.url(),
+            parsed.username(),
+            parsed.token(),
+            allow_plain_http,
+        )
+    }
+
+    /// A connection string for a server whose token is registered on this
+    /// PC, to paste on another PC. `server_url` defaults to the saved one,
+    /// `username` to the saved one when the server is the saved one. The
+    /// token is read from the OS store; a browser sign-in does not count.
+    /// The answer is a secret equal to the token.
+    pub fn connection_string(
+        &self,
+        server_url: Option<&str>,
+        username: Option<&str>,
+    ) -> Result<String> {
+        let settings = self.settings();
+        let saved = Some(settings.server_url.as_str()).filter(|url| !url.trim().is_empty());
+        let url = server_url
+            .filter(|url| !url.trim().is_empty())
+            .or(saved)
+            .ok_or_else(|| {
+                Error::message(
+                    "サーバーの URL がありません。先にこの PC でトークンを登録してください。",
+                )
+            })?;
+        let base = server_base(url)?;
+        let same_server = saved
+            .and_then(site_key)
+            .is_some_and(|key| site_key(&base).as_deref() == Some(key.as_str()));
+        let username = username
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                same_server
+                    .then_some(settings.username.trim())
+                    .filter(|name| !name.is_empty())
+            })
+            .ok_or_else(|| {
+                Error::message(format!(
+                    "{base} のユーザー名が分かりません。このサーバーのトークンを、この PC で登録してください。"
+                ))
+            })?;
+        let secret = self
+            .credentials
+            .registered_token(&base, username)?
+            .ok_or_else(|| {
+                Error::message(format!(
+                    "{base} の {username} のトークンが、この PC に登録されていません。ブラウザでのサインインからは作れません。"
+                ))
+            })?;
+        Ok(ConnectionString::new(&base, username, secret.password()).encode())
     }
 
     pub fn token_forget(&self) -> Result<TokenState> {

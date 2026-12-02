@@ -6,7 +6,7 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
 - 立てるもの: Forgejo（自分で持つ GitHub のようなもの）1つ。Git LFS（大きなファイルの置き場）つき。
 - 開けるポート: HTTP の1つだけ（既定は `3000`）。SSH は使いません。
 - 置き場所の前提: 家の LAN の中か、VPN（Tailscale など）の中で使います。インターネットにそのまま出すときは「[外へ出すとき](#8-外へ出すとき)」を読んでください。
-- 初期設定は自動です。ブラウザの初期設定画面は出ません。管理者のユーザーと、アプリ用のトークンが最初の起動で作られます。
+- 初期設定は自動です。ブラウザの初期設定画面は出ません。管理者のユーザーと、アプリ用のトークンが最初の起動で作られ、アプリに貼り付ける「接続の文字列」が1行で表示されます。
 
 試した結果は [`docs/SERVER-RESULTS.md`](../docs/SERVER-RESULTS.md) にあります。
 
@@ -56,7 +56,7 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
    docker compose up -d
    ```
    初回はイメージのダウンロードがあるので、数十秒〜数分かかります。
-4. 管理者のパスワードとアプリ用のトークンを表示します。
+4. 管理者のパスワードと、アプリに貼り付ける接続の文字列を表示します。
    ```sh
    docker compose logs init
    ```
@@ -65,10 +65,12 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
     Server URL : http://<サーバーのアドレス>:3000/
     Admin user : vcc
     Password   : （自動で作ったパスワード）
-    App token  : （アプリに登録するトークン）
-                 scopes: write:repository,write:user
+    Connection : vccsync1:（長い英数字。アプリに貼り付ける接続の文字列）
+                 Paste this one line into the app (接続の文字列).
+                 It holds the app token (scopes: write:repository,write:user):
+                 keep it secret like a password.
    ```
-   **この2つは、ここでしか表示されません。** パスワード管理ソフトなどに控えてください。
+   **パスワードと接続の文字列は、ここでしか表示されません。** パスワード管理ソフトなどに控えてください。接続の文字列には、サーバーの URL（`FORGEJO_ROOT_URL`）・ユーザー名・アプリ用のトークンが入っています。トークンを含むので、パスワードと同じく秘密です。
 5. 控えたら、表示を消します（ログに残さないため）。
    ```sh
    docker compose rm -f init
@@ -78,14 +80,24 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
 
 ## 3. アプリからつなぐ
 
-各 PC の vcc-git-sync で、画面の下の「アクセストークン」の欄に次を入れ、「OS の資格情報ストアに登録」を押します。
+各 PC の vcc-git-sync で、画面の下の「アクセストークン」の欄の「接続の文字列」に、手順 2-4 の `Connection :` の後ろの1行（`vccsync1:` から最後まで）を貼り付け、「接続の文字列で登録」を押します。URL・ユーザー名・トークンを別々に入れる必要はありません。
+
+CLI では、接続の文字列を標準入力か環境変数で渡します（引数では受け取りません。トークンがコマンドの記録に残らないように）。
+
+```sh
+vcc-git-sync app connect                       # 貼り付けて Enter
+vcc-git-sync app connect --from-env VCC_CONN   # 環境変数 VCC_CONN から
+```
+
+接続の文字列の中身は次の3つです。手で入れたいときは、同じ欄の下の「手で入れる場合」に入れて「OS の資格情報ストアに登録」を押します。
 
 | 欄 | 入れるもの |
 |---|---|
 | サーバーの URL | `FORGEJO_ROOT_URL` と同じ（例: `http://192.168.1.20:3000/`） |
 | ユーザー名 | `vcc`（`.env` の `FORGEJO_ADMIN_USER`） |
-| トークン | 手順 2-4 の `App token` |
+| トークン | アプリ用のトークン（「トークンを足す」で発行したものなど） |
 
+- 接続の文字列は、前後の空白や改行があっても構いません。途中で切れていたり、違う文字列だったりすると「接続の文字列が壊れています」などと出て、何も保存しません。
 - URL は `http://` か `https://` から書きます（書き忘れると、どちらかを書くよう言われます。アプリは推測で補いません）。前後の空白と末尾の `/` は、あっても無くても構いません。
 - 押すと、アプリはまずサーバーに問い合わせ（サーバーには何も書き込みません）、次を確かめてから OS の資格情報ストアに保存します。結果は欄の上の文に出ます。
   - サーバーに届くか（届かなければ「サーバーに届きません」。URL・ポート・サーバーが動いているか）。
@@ -96,7 +108,7 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
   - サーバーのアドレスの設定（`FORGEJO_ROOT_URL`）が、この PC からつないだ URL と合っているか（違うときは「サーバーの設定では、このサーバーのアドレスは…ですが、この PC は…でつないでいます」と直し方を出します。登録自体は止めません）。
   - すべて通ると「サーバーに届き、トークンが有効で、取り込み（リポジトリの作成）と同期に要る権限があることを確かめました。サーバーのアドレスの設定も合っています。」と出ます。
 - `http://` のサーバーでは「この接続は暗号化されていません。家の LAN や VPN の中だけで使ってください。」と出ます。アプリが `http://` でトークンを送るのは、アドレスが LAN・VPN の中のもの（`192.168.x.x`、`10.x.x.x`、`172.16〜31.x.x`、Tailscale などの `100.64〜127.x.x`、`localhost`）か、名前が `nas.local` や `nas` のような LAN の中の名前のときだけです。それ以外の名前（インターネット上の名前）で `http://` を使うと止まります。そのサーバーを `https://` にするのが勧める方法です。どうしても `http://` で使うときは、「このサーバーに限って、暗号化されていない http:// でトークンを送ることを許可する」に印を付けて登録します（そのサーバーだけに効きます）。CLI では `--allow-plain-http <URL>` です。
-- 2台目の PC にも同じトークンを入れられます。PC ごとに分けたいとき（1台だけ無効にしたいときなど）は、[4. ふだんの操作](#4-ふだんの操作)の「トークンを足す」で発行します。
+- 2台目の PC にも同じ接続の文字列を貼り付けられます。控えを無くしたときは、登録済みの PC の「接続の文字列をコピー（ほかの PC 用）」か、CLI の `vcc-git-sync app connection-string` で、その PC に登録されたトークンから作り直せます（ブラウザでのサインインからは作れません）。PC ごとにトークンを分けたいとき（1台だけ無効にしたいときなど）は、[4. ふだんの操作](#4-ふだんの操作)の「トークンを足す」で発行します。
 - `http://` のサーバーでは、Git Credential Manager が「暗号化されていない HTTP は勧めない」という警告を出すことがあります。LAN・VPN の中で使う前提なので、そのままで構いません。
 - ブラウザでサインインして使う場合は、トークンを入れずに「URL とユーザー名だけ保存」を押します（このときは上の確認はしません）。
 
@@ -108,7 +120,7 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
 | ログを見る | `docker compose logs -f forgejo`（Ctrl+C で抜ける） |
 | 止める（データは残る） | `docker compose stop` |
 | 動かす | `docker compose up -d` |
-| トークンを足す | `docker compose exec -u git forgejo forgejo admin user generate-access-token -u vcc -t <名前> --scopes write:repository,write:user --raw` |
+| トークンを足す | `docker compose exec -u git forgejo forgejo admin user generate-access-token -u vcc -t <名前> --scopes write:repository,write:user --raw`。表示されるのはトークンだけです。その PC のアプリでは「手で入れる場合」の3つの欄に入れて登録します。登録した PC で「接続の文字列をコピー」（CLI は `app connection-string`）を使うと、そのトークンの接続の文字列が作れます |
 | パスワードを変える | `docker compose exec -u git forgejo forgejo admin user change-password --username vcc --password <新しいパスワード> --must-change-password=false` |
 
 - サーバーの PC を再起動しても、Docker が起動すれば Forgejo も自動で起動します（`restart: unless-stopped`）。
@@ -210,7 +222,7 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
 | `docker compose up` で `required variable FORGEJO_ROOT_URL is missing` | `.env` が無いか、`FORGEJO_ROOT_URL` が空。手順2をやり直す |
 | `port is already allocated` | ポートがほかのソフトと重なっている。`.env` の `FORGEJO_HTTP_PORT` と `FORGEJO_ROOT_URL` のポートを変える |
 | `dependency failed to start: container ... is unhealthy` | Forgejo が起動できていない。`docker compose logs forgejo` を見る |
-| `docker compose logs init` に何も出ない・パスワードが出ない | すでに初期設定が済んでいる（`init: already set up`）。パスワードは「パスワードを変える」で設定し直し、トークンは「トークンを足す」で発行する |
+| `docker compose logs init` に何も出ない・パスワードや接続の文字列が出ない | すでに初期設定が済んでいる（`init: already set up`）。パスワードは「パスワードを変える」で設定し直し、トークンは「トークンを足す」で発行する。登録済みの PC があれば、そこで接続の文字列を作り直せる（[3. アプリからつなぐ](#3-アプリからつなぐ)） |
 | 小さいファイルは送れるのに、大きいファイル（LFS）だけ失敗する。`LFS: Put "http://…"` や `no such host` と出る | `FORGEJO_ROOT_URL` が、PC が実際に使うアドレスと違う。直して `docker compose up -d` |
 | 外から使うと大きいファイルだけ失敗する（`413` など） | 前に置いたプロキシやトンネルのサイズ上限。「[外へ出すとき](#8-外へ出すとき)」 |
 | PC からつながらない | サーバーのファイアウォールで `FORGEJO_HTTP_PORT` を開ける。`FORGEJO_BIND` が `127.0.0.1` になっていないか確かめる |
@@ -224,7 +236,7 @@ Docker が動く PC・NAS・VPS のどれでも、同じ手順で立てられま
 | `compose.yaml` | サービスの定義 |
 | `.env.example` | 設定の見本。コピーして `.env` にする（`.env` は Git に入れない） |
 | `scripts/prepare.sh` | 初回だけ、Forgejo の暗号用の鍵（`SECRET_KEY`）を作ってボリュームに置く |
-| `scripts/init.sh` | 初回だけ、管理者とトークンを作って表示する。済んだ印をボリュームに残し、2回目からは何もしない |
+| `scripts/init.sh` | 初回だけ、管理者とトークンを作り、パスワードと接続の文字列を表示する。済んだ印をボリュームに残し、2回目からは何もしない |
 | `scripts/backup.sh`・`scripts/restore.sh` | バックアップと戻し |
 
 スクリプトはどれも Forgejo のイメージの中で動くので、サーバーの OS（Windows・macOS・Linux）に関係なく同じ手順です。

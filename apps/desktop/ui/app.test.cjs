@@ -787,6 +787,49 @@ test('the token form sends the http allowance and shows the unencrypted note', a
   assert.equal(a.document.querySelector('#token-allow-http').checked, false);
 });
 
+test('the connection string field registers in one paste and is cleared', async () => {
+  const a = await app({
+    token_connect: () => ({
+      server_url: 'http://192.168.1.20:3000/', username: 'alice', registered: true,
+      transport: 'lan-http', plain_http_allowed: false,
+      check: { reachable: true, token_valid: true, can_create_repository: true, root_url_status: 'ok', problems: [], notes: [] },
+    }),
+  });
+  a.document.querySelector('#connect-value').value = '\n vccsync1:eyJ2IjoxfQ \n';
+  a.document.querySelector('#token-allow-http').checked = true;
+  await a.document.querySelector('#connect-save').listeners.click();
+  const call = a.calls.find(c => c.command === 'token_connect');
+  // Sent as pasted; the backend trims it.
+  assert.equal(call.args.connection, '\n vccsync1:eyJ2IjoxfQ \n');
+  assert.equal(call.args.allowPlainHttp, true);
+  assert.equal(a.calls.filter(c => c.command === 'token_register').length, 0);
+  assert.equal(a.document.querySelector('#connect-value').value, '');
+  assert.equal(a.document.querySelector('#token-url').value, 'http://192.168.1.20:3000/');
+  assert.equal(a.document.querySelector('#token-user').value, 'alice');
+  assert.match(a.document.querySelector('#message').textContent, /接続の文字列で登録しました/);
+  assert.match(a.document.querySelector('#token-state').textContent, /アドレスの設定も合っています/);
+});
+
+test('a refused connection string is cleared and the reason is shown', async () => {
+  const a = await app({
+    token_connect: () => { throw '接続の文字列が壊れています。'; },
+  });
+  a.document.querySelector('#connect-value').value = 'vccsync1:broken';
+  await a.document.querySelector('#connect-save').listeners.click();
+  assert.equal(a.document.querySelector('#connect-value').value, '');
+  assert.match(a.document.querySelector('#message').textContent, /壊れています/);
+});
+
+test('the connection string for another PC is copied, not shown', async () => {
+  const a = await app({ token_connection_string: () => 'vccsync1:eyJ2IjoxfQ' });
+  await a.document.querySelector('#connect-copy').listeners.click();
+  assert.deepEqual(a.clipboard, ['vccsync1:eyJ2IjoxfQ']);
+  const text = a.document.querySelector('#message').textContent;
+  assert.match(text, /コピーしました/);
+  assert.match(text, /秘密/);
+  assert.doesNotMatch(text, /vccsync1:/);
+});
+
 test('an import that could not protect main shows the warning with the result', () => {
   const a = { context: null };
   return app().then((x) => {

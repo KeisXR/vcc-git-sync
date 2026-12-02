@@ -217,6 +217,25 @@ impl CredentialStore {
         Ok(None)
     }
 
+    /// The token registered for exactly this server and user, without
+    /// falling back to a browser sign-in (which [`Self::fill`] would).
+    /// `None` when the store has none for this user.
+    pub fn registered_token(&self, server_url: &str, username: &str) -> Result<Option<Secret>> {
+        let target = parse_target(server_url)?;
+        check_username(username)?;
+        let input = format!(
+            "protocol={}
+host={}
+username={username}
+
+",
+            target.protocol, target.host
+        );
+        Ok(self
+            .fill_once(&input)?
+            .filter(|secret| secret.username().is_empty() || secret.username() == username))
+    }
+
     fn fill_once(&self, input: &str) -> Result<Option<Secret>> {
         let mut child = self
             .git()

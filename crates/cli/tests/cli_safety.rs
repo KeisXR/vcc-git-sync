@@ -1700,3 +1700,151 @@ fn app_plan_refuses_a_public_http_server_without_an_explicit_allowance() {
     assert!(!ok);
     assert!(err.contains("is not set"), "{err}");
 }
+
+/// `app connect` reads the connection string from stdin or an environment
+/// variable (never an argument), registers it through the app's token path
+/// into the credential helper, and `app connection-string` makes the same
+/// string again. The helper is a file in the test folder (no OS store), and
+/// the server address is a closed local port, so nothing is contacted.
+#[test]
+fn app_connect_reads_the_string_from_stdin_or_env_and_connection_string_makes_it_again() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use vcc_git_sync::connection::ConnectionString;
+
+    let tmp = Temp::new();
+    let config = tmp.path.join("cfg").join("config.toml");
+    let root = tmp.path.join("vcc");
+    fs::create_dir_all(&root).unwrap();
+    let vault = tmp
+        .path
+        .join("vault.txt")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let gitconfig = tmp.path.join("gitconfig");
+    fs::write(
+        &gitconfig,
+        format!(
+            "[credential]\n\thelper = \"!f() {{ case $1 in store) cat > '{vault}' ;; get) cat >/dev/null; test -f '{vault}' && cat '{vault}' ;; erase) cat >/dev/null; rm -f '{vault}' ;; esac; }}; f\"\n"
+        ),
+    )
+    .unwrap();
+    // A local port with nothing listening: the check reports "unreachable",
+    // which still stores the token (only a token the server rejects is not).
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let token = "tok-cli-SECRET-4567";
+    let text = ConnectionString::new(&url, "alice", token).encode();
+
+    let config_s = config.display().to_string();
+    let root_s = root.display().to_string();
+    let app = |args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]| {
+        let mut cmd = Command::new(bin());
+        cmd.args(["app", "--config", &config_s, "--root", &root_s])
+            .args(args)
+            .env("VCC_GIT_SYNC_CONFIG", &config_s)
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().expect("vcc-git-sync binary");
+        let mut input = child.stdin.take().unwrap();
+        if let Some(stdin) = stdin {
+            input.write_all(stdin.as_bytes()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    // Not accepted as an argument.
+    let (ok, _, err) = app(&["connect", &text], None, &[]);
+    assert!(!ok);
+    assert!(!err.contains(token), "{err}");
+    // Empty stdin, an unset variable, a broken string: clear refusals.
+    let (ok, _, err) = app(&["connect"], Some(""), &[]);
+    assert!(!ok);
+    assert!(err.contains("--from-env"), "{err}");
+    let (ok, _, err) = app(
+        &["connect", "--from-env", "VCC_GIT_SYNC_TEST_UNSET_CONN_7Q"],
+        None,
+        &[],
+    );
+    assert!(!ok);
+    assert!(err.contains("設定されていません"), "{err}");
+    let (ok, out, err) = app(&["connect"], Some(&format!("{text}x!")), &[]);
+    assert!(!ok);
+    assert!(err.contains("壊れています"), "{err}");
+    assert!(!err.contains(token) && !out.contains(token), "{err}");
+    assert!(!fs::metadata(&vault).is_ok_and(|m| m.len() > 0));
+
+    // From stdin, pasted with line breaks.
+    let (ok, out, err) = app(&["connect"], Some(&format!("\r\n{text}\r\n")), &[]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains(&url), "{out}");
+    assert!(out.contains("登録済み"), "{out}");
+    assert!(out.contains("サーバーに届く: いいえ"), "{out}");
+    assert!(!out.contains(token) && !err.contains(token), "{out}\n{err}");
+    assert!(fs::read_to_string(&vault).unwrap().contains(token));
+    let settings = fs::read_to_string(config.with_file_name("settings.json")).unwrap();
+    assert!(settings.contains(&url), "{settings}");
+    assert!(!settings.contains(token), "{settings}");
+
+    // From an environment variable, with --json.
+    let (ok, out, err) = app(
+        &["connect", "--from-env", "VCC_GIT_SYNC_TEST_CONN", "--json"],
+        None,
+        &[("VCC_GIT_SYNC_TEST_CONN", &text)],
+    );
+    assert!(ok, "{out}\n{err}");
+    let state: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(state["server_url"], url.as_str());
+    assert_eq!(state["registered"], true);
+    assert_eq!(state["check"]["reachable"], false);
+    assert!(!out.contains(token));
+
+    // `--allow-plain-http` must name the server in the string.
+    let (ok, _, err) = app(
+        &[
+            "connect",
+            "--allow-plain-http",
+            "http://other.example.test:3000/",
+        ],
+        Some(&text),
+        &[],
+    );
+    assert!(!ok);
+    assert!(err.contains("違います"), "{err}");
+
+    // The string made again: same values, with the warning on stderr.
+    let (ok, out, err) = app(&["connection-string"], None, &[]);
+    assert!(ok, "{out}\n{err}");
+    assert!(err.contains("秘密"), "{err}");
+    let again = ConnectionString::parse(out.trim()).unwrap();
+    assert_eq!(again.url(), url);
+    assert_eq!(again.username(), "alice");
+    assert_eq!(again.token(), token);
+    let (ok, out, _) = app(
+        &["connection-string", "--server", &url, "--json"],
+        None,
+        &[],
+    );
+    assert!(ok);
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let made = value["connection_string"].as_str().unwrap();
+    assert_eq!(ConnectionString::parse(made).unwrap(), again);
+}
