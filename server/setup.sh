@@ -182,18 +182,15 @@ lan_addresses() {
     awk 'NF && !seen[$0]++'
 }
 
-# The Tailscale name and address of this machine, if the CLI is here.
-# Read-only calls; no Tailscale setting is changed.
+# The Tailscale address of this machine, if the CLI is here. The address
+# only: the app sends a token over plain http to a VPN address, but not to
+# a *.ts.net name (transport.rs). Read-only call; no setting is changed.
 tailscale_addresses() {
   ts=tailscale
   if ! command -v tailscale >/dev/null 2>&1; then
     ts=/Applications/Tailscale.app/Contents/MacOS/Tailscale
     [ -x "$ts" ] || return 0
   fi
-  name=$("$ts" status --json 2>/dev/null | tr -d '\r' |
-    awk '/"Self"[[:space:]]*:/ { self = 1 } self && /"DNSName"/ { print; exit }' |
-    sed -n 's/.*"DNSName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed 's/\.$//')
-  [ -n "$name" ] && printf '%s\n' "$name"
   "$ts" ip -4 2>/dev/null | tr -d '\r' | head -n 1
 }
 

@@ -201,11 +201,9 @@ function Get-TailscaleAddresses {
     $exe = (Get-Command tailscale -ErrorAction SilentlyContinue)
     $path = if ($exe) { $exe.Source } else { Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe' }
     if (-not (Test-Path -LiteralPath $path)) { return @() }
+    # The address only: the app sends a token over plain http to a VPN
+    # address, but not to a *.ts.net name (transport.rs).
     $out = @()
-    try {
-        $status = (& $path status --json 2>$null | Out-String) | ConvertFrom-Json
-        if ($status.Self -and $status.Self.DNSName) { $out += $status.Self.DNSName.TrimEnd('.') }
-    } catch { }
     try {
         $ip = (& $path ip -4 2>$null | Select-Object -First 1)
         if ($ip) { $out += $ip.Trim() }
