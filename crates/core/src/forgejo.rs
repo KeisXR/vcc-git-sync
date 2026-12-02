@@ -34,7 +34,7 @@ use zeroize::Zeroize;
 use crate::credentials::CredentialStore;
 use crate::error::{Error, Result};
 use crate::redact::{redact_with_secrets, remote_has_userinfo};
-use crate::transport::{site_key, token_transport, Transport};
+use crate::transport::{root_url_key, site_key, token_transport, Transport};
 
 /// Path of the project marker inside a repository (DESIGN §3.3).
 pub const PROJECT_FILE: &str = ".vcc-git-sync/project.json";
@@ -74,6 +74,56 @@ pub enum Protection {
     AlreadyProtected,
 }
 
+/// Whether the server's configured `ROOT_URL` (`FORGEJO_ROOT_URL`) matches
+/// the URL this PC connects to. When it differs, Git LFS uploads fail because
+/// Forgejo builds LFS upload URLs from `ROOT_URL`, not the request Host.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RootUrlStatus {
+    /// Scheme, host (case-insensitive), normalized port, and path prefix match.
+    Ok,
+    /// Differs from the URL this PC uses.
+    Mismatch,
+    /// Could not be read from the server.
+    #[default]
+    Unknown,
+}
+
+/// Result of comparing the server's `ROOT_URL` with the client URL.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct RootUrlCheck {
+    pub status: RootUrlStatus,
+    pub server_root_url: Option<String>,
+    pub client_url: Option<String>,
+}
+
+impl RootUrlCheck {
+    pub fn unknown() -> Self {
+        Self::default()
+    }
+
+    pub fn mismatch_message(&self) -> Option<String> {
+        if self.status != RootUrlStatus::Mismatch {
+            return None;
+        }
+        let server = self.server_root_url.as_deref()?;
+        let client = self.client_url.as_deref()?;
+        Some(root_url_mismatch_message(server, client))
+    }
+}
+
+/// Note shown when the server's `ROOT_URL` could not be read by any method.
+pub const ROOT_URL_UNKNOWN_NOTE: &str =
+    "サーバーのアドレスの設定（FORGEJO_ROOT_URL）は確かめられませんでした。";
+
+/// Plain-words guidance when the server's `ROOT_URL` differs from the URL
+/// this PC connects to.
+pub fn root_url_mismatch_message(server_root_url: &str, client_url: &str) -> String {
+    format!(
+        "サーバーの設定では、このサーバーのアドレスは {server_root_url} ですが、この PC は {client_url} でつないでいます。このままでは、大きなファイル（画像や音声など）の送信が失敗します。サーバーの server/.env の FORGEJO_ROOT_URL を {client_url} にして、docker compose up -d し直してください。VPN を使っているなら、VPN の中のアドレス1つを、すべての PC で使うのが確実です。"
+    )
+}
+
 /// What onboarding needs from the server. Tests use a fake on bare repos.
 pub trait ServerApi: Send + Sync {
     /// The account the secret belongs to. Repositories are created under it.
@@ -97,6 +147,11 @@ pub trait ServerApi: Send + Sync {
     /// (no `read:user`, so certainly no `write:user`). The plan stops early.
     fn cannot_create(&self) -> bool {
         false
+    }
+    /// Compare the server's configured `ROOT_URL` with the URL this PC uses.
+    /// Defaults to `Unknown` for non-HTTP implementations (such as [`LocalServer`]).
+    fn root_url_check(&self) -> RootUrlCheck {
+        RootUrlCheck::unknown()
     }
 }
 
@@ -154,6 +209,7 @@ pub struct ForgejoClient {
     secret: Secret,
     agent: ureq::Agent,
     limited: std::sync::atomic::AtomicBool,
+    observed_root_url: std::sync::Mutex<Option<Option<String>>>,
 }
 
 impl std::fmt::Debug for ForgejoClient {
@@ -189,6 +245,7 @@ impl ForgejoClient {
             secret,
             agent,
             limited: std::sync::atomic::AtomicBool::new(false),
+            observed_root_url: std::sync::Mutex::new(None),
         })
     }
 
@@ -249,6 +306,80 @@ impl ForgejoClient {
                 "サーバーに接続できません: {}",
                 self.clean(&transport.to_string())
             ))),
+        }
+    }
+
+    fn send_anonymous(&self, request: ureq::Request) -> Result<Reply> {
+        let request = request.set("Accept", "application/json");
+        match request.call() {
+            Ok(response) => Ok(Reply {
+                status: response.status(),
+                location: response.header("location").map(str::to_string),
+                body: read_body(response)?,
+            }),
+            Err(ureq::Error::Status(status, response)) => Ok(Reply {
+                status,
+                location: response.header("location").map(str::to_string),
+                body: read_body(response).unwrap_or_default(),
+            }),
+            Err(ureq::Error::Transport(transport)) => Err(Error::Offline(format!(
+                "サーバーに接続できません: {}",
+                self.clean(&transport.to_string())
+            ))),
+        }
+    }
+
+    fn remember_root_url(&self, root_url: Option<String>) {
+        if let Ok(mut slot) = self.observed_root_url.lock() {
+            *slot = Some(root_url);
+        }
+    }
+
+    /// Fallback for reading `ROOT_URL` when `GET /api/v1/user` did not carry
+    /// `html_url` or an error `url`. Sent without `Authorization` and without
+    /// following redirects, only to `self.base`.
+    fn root_url_from_openid(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct OpenIdConfig {
+            #[serde(default)]
+            issuer: String,
+        }
+        let url = format!("{}.well-known/openid-configuration", self.base);
+        let reply = self.send_anonymous(self.agent.get(&url)).ok()?;
+        if reply.status != 200 {
+            return None;
+        }
+        let config: OpenIdConfig = serde_json::from_slice(&reply.body).ok()?;
+        server_base(&config.issuer).ok()
+    }
+
+    fn evaluate_root_url(&self, server_root_url: Option<String>) -> RootUrlCheck {
+        let Some(server_root_url) = server_root_url else {
+            return RootUrlCheck {
+                status: RootUrlStatus::Unknown,
+                server_root_url: None,
+                client_url: Some(self.base.clone()),
+            };
+        };
+        let server_root_url = self.clean(&server_root_url);
+        let (Some(client_key), Some(server_key)) =
+            (root_url_key(&self.base), root_url_key(&server_root_url))
+        else {
+            return RootUrlCheck {
+                status: RootUrlStatus::Unknown,
+                server_root_url: None,
+                client_url: Some(self.base.clone()),
+            };
+        };
+        let status = if client_key == server_key {
+            RootUrlStatus::Ok
+        } else {
+            RootUrlStatus::Mismatch
+        };
+        RootUrlCheck {
+            status,
+            server_root_url: Some(server_root_url),
+            client_url: Some(self.base.clone()),
         }
     }
 
@@ -375,6 +506,10 @@ pub struct AccessReport {
     /// `write:user` (with `write:repository`): the first PC can create the
     /// repository on the server.
     pub can_create_repository: Option<bool>,
+    /// Whether the server's configured `ROOT_URL` matches the URL this PC uses.
+    pub root_url_status: RootUrlStatus,
+    /// The server's configured `ROOT_URL`, when the server reported it.
+    pub server_root_url: Option<String>,
     /// Concrete things to fix, in the screen's words.
     pub problems: Vec<String>,
     /// What could not be checked, and why.
@@ -393,6 +528,41 @@ const NO_WRITE_USER: &str = "トークンに user の読み書きの権限があ
 
 fn scope_refused(reply: &Reply, scope: &str) -> bool {
     reply.status == 403 && String::from_utf8_lossy(&reply.body).contains(scope)
+}
+
+/// Extract Forgejo's `ROOT_URL` from `GET /api/v1/user`'s `html_url`
+/// (e.g. `http://host:3000/forgejo/alice` -> `http://host:3000/forgejo/`).
+fn root_url_from_user_html(html_url: &str, login: &str) -> Option<String> {
+    let login = login.trim();
+    if login.is_empty() || login.contains('/') {
+        return None;
+    }
+    let url = server_base(html_url).ok()?;
+    let without_slash = url.strip_suffix('/')?;
+    let (prefix, last) = without_slash.rsplit_once('/')?;
+    let (_, after_scheme) = prefix.split_once("://")?;
+    if after_scheme.is_empty() || !last.eq_ignore_ascii_case(login) {
+        return None;
+    }
+    server_base(prefix).ok()
+}
+
+/// Extract Forgejo's `ROOT_URL` from an API error JSON's `url` field
+/// (e.g. `http://host:3000/forgejo/api/swagger` -> `http://host:3000/forgejo/`).
+fn root_url_from_error_body(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ApiError {
+        #[serde(default)]
+        url: String,
+    }
+    let err: ApiError = serde_json::from_slice(body).ok()?;
+    let url = server_base(&err.url).ok()?;
+    let prefix = url.strip_suffix("/api/swagger/")?;
+    let (_, after_scheme) = prefix.split_once("://")?;
+    if after_scheme.is_empty() {
+        return None;
+    }
+    server_base(prefix).ok()
 }
 
 impl ForgejoClient {
@@ -447,10 +617,12 @@ impl ForgejoClient {
                 return out;
             }
         };
+        let mut server_root_url: Option<String> = None;
         match user.status {
             200 => {
                 out.token_valid = Some(true);
                 if let Ok(found) = serde_json::from_slice::<ApiUser>(&user.body) {
+                    server_root_url = root_url_from_user_html(&found.html_url, &found.login);
                     if !username.trim().is_empty()
                         && !found.login.eq_ignore_ascii_case(username.trim())
                     {
@@ -473,8 +645,10 @@ impl ForgejoClient {
                 out.token_valid = Some(true);
                 out.can_create_repository = Some(false);
                 out.problems.push(format!("{NO_WRITE_USER}{RECREATE}"));
+                server_root_url = root_url_from_error_body(&user.body);
             }
             status => {
+                server_root_url = root_url_from_error_body(&user.body);
                 out.notes.push(format!(
                     "トークンを確かめられませんでした（GET /user が {status}）"
                 ));
@@ -562,6 +736,22 @@ impl ForgejoClient {
                 "トークンに repository の読み書きの権限がありません。同期（受け取り・送信・ロック）に要ります。{RECREATE}"
             ));
         }
+        let server_root_url = server_root_url.or_else(|| self.root_url_from_openid());
+        self.remember_root_url(server_root_url.clone());
+        let root_check = self.evaluate_root_url(server_root_url);
+        out.root_url_status = root_check.status;
+        out.server_root_url = root_check.server_root_url.clone();
+        match root_check.status {
+            RootUrlStatus::Ok => {}
+            RootUrlStatus::Mismatch => {
+                if let Some(msg) = root_check.mismatch_message() {
+                    out.problems.push(msg);
+                }
+            }
+            RootUrlStatus::Unknown => {
+                out.notes.push(ROOT_URL_UNKNOWN_NOTE.to_string());
+            }
+        }
         out
     }
 }
@@ -579,6 +769,8 @@ fn read_body(response: ureq::Response) -> Result<Vec<u8>> {
 #[derive(Deserialize)]
 struct ApiUser {
     login: String,
+    #[serde(default)]
+    html_url: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -636,9 +828,15 @@ impl ServerApi for ForgejoClient {
             let user: ApiUser = serde_json::from_slice(&reply.body).map_err(|err| {
                 Error::message(format!("ユーザーの確認: 応答を読めません: {err}"))
             })?;
+            if let Some(root) = root_url_from_user_html(&user.html_url, &user.login) {
+                self.remember_root_url(Some(root));
+            }
             return Ok(user.login);
         }
         if reply.status == 403 && segment_ok(&self.secret.username) {
+            if let Some(root) = root_url_from_error_body(&reply.body) {
+                self.remember_root_url(Some(root));
+            }
             self.limited
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(self.secret.username.clone());
@@ -707,6 +905,23 @@ impl ServerApi for ForgejoClient {
 
     fn cannot_create(&self) -> bool {
         self.limited.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn root_url_check(&self) -> RootUrlCheck {
+        let observed = self
+            .observed_root_url
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let server_root = match observed {
+            Some(found) => found,
+            None => {
+                let found = self.root_url_from_openid();
+                self.remember_root_url(found.clone());
+                found
+            }
+        };
+        self.evaluate_root_url(server_root)
     }
 
     fn create_repo(&self, name: &str) -> Result<CreateOutcome> {
@@ -1848,6 +2063,302 @@ mod tests {
             "alice",
             "MyWorld",
         ));
+    }
+
+    #[test]
+    fn root_url_check_handles_match_host_port_scheme_subpath_403_unknown_and_no_token_leak() {
+        // Helper for a full-scope server where `GET /api/v1/user` returns `html_url`.
+        let make_user_server = |html_url_fn: fn(&str) -> String| {
+            serve_with_location(move |line, base| {
+                if let Some((status, body)) = version_and_search(line) {
+                    (status, None, body)
+                } else if line.starts_with("GET /api/v1/user ") {
+                    let html = html_url_fn(base);
+                    (
+                        "200 OK",
+                        None,
+                        format!(r#"{{"login":"alice","html_url":"{html}"}}"#),
+                    )
+                } else if line.starts_with("POST /api/v1/user/repos ") {
+                    (
+                        "422 Unprocessable Entity",
+                        None,
+                        r#"{"message":"[Name]: Required"}"#.to_string(),
+                    )
+                } else {
+                    ("404 Not Found", None, "{}".to_string())
+                }
+            })
+        };
+
+        // (a) Match via GET /api/v1/user html_url (no extra openid request needed).
+        let (base, log) = make_user_server(|base| format!("{base}alice"));
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.root_url_status, RootUrlStatus::Ok);
+        assert_eq!(report.server_root_url.as_deref(), Some(base.as_str()));
+        assert!(report.notes.is_empty(), "{report:?}");
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("openid-configuration")),
+            "openid fallback is skipped when /user already gave html_url"
+        );
+        // Also via ServerApi::login + root_url_check.
+        assert_eq!(client.login().unwrap(), "alice");
+        assert_eq!(client.root_url_check().status, RootUrlStatus::Ok);
+
+        // (b) Host mismatch.
+        let (base, _) = make_user_server(|_| "http://192.168.1.20:3000/alice".to_string());
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.token_valid, Some(true));
+        assert_eq!(report.root_url_status, RootUrlStatus::Mismatch);
+        assert_eq!(
+            report.server_root_url.as_deref(),
+            Some("http://192.168.1.20:3000/")
+        );
+        assert!(report
+            .problems
+            .iter()
+            .any(|p| p.contains("http://192.168.1.20:3000/")
+                && p.contains(&base)
+                && p.contains("FORGEJO_ROOT_URL")));
+
+        // (c) Port mismatch (same host 127.0.0.1, different port).
+        let (base, _) = make_user_server(|_| "http://127.0.0.1:3000/alice".to_string());
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.root_url_status, RootUrlStatus::Mismatch);
+        assert_eq!(
+            report.server_root_url.as_deref(),
+            Some("http://127.0.0.1:3000/")
+        );
+
+        // (d) http vs https mismatch.
+        let (base, _) =
+            make_user_server(|base| format!("{}alice", base.replacen("http://", "https://", 1)));
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.root_url_status, RootUrlStatus::Mismatch);
+        assert!(report
+            .server_root_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://")));
+
+        // (e) Subpath: matching subpath passes; missing or different subpath mismatches.
+        let (base, _) = serve_with_location(|line, base| {
+            if line.starts_with("GET /forgejo/api/v1/version ") {
+                ("200 OK", None, r#"{"version":"15.0.12"}"#.to_string())
+            } else if line.starts_with("GET /forgejo/api/v1/user ") {
+                (
+                    "200 OK",
+                    None,
+                    format!(r#"{{"login":"alice","html_url":"{base}forgejo/alice"}}"#),
+                )
+            } else if line.starts_with("GET /forgejo/api/v1/repos/search") {
+                ("200 OK", None, r#"{"ok":true,"data":[]}"#.to_string())
+            } else if line.starts_with("POST /forgejo/api/v1/user/repos ") {
+                (
+                    "422 Unprocessable Entity",
+                    None,
+                    r#"{"message":"[Name]: Required"}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let sub_base = format!("{base}forgejo/");
+        let client = ForgejoClient::new(&sub_base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.root_url_status, RootUrlStatus::Ok);
+        assert_eq!(report.server_root_url.as_deref(), Some(sub_base.as_str()));
+
+        let (base, _) = serve_with_location(|line, base| {
+            if line.starts_with("GET /forgejo/api/v1/version ") {
+                ("200 OK", None, r#"{"version":"15.0.12"}"#.to_string())
+            } else if line.starts_with("GET /forgejo/api/v1/user ") {
+                // Server thinks ROOT_URL has no `/forgejo/` subpath.
+                (
+                    "200 OK",
+                    None,
+                    format!(r#"{{"login":"alice","html_url":"{base}alice"}}"#),
+                )
+            } else if line.starts_with("GET /forgejo/api/v1/repos/search") {
+                ("200 OK", None, r#"{"ok":true,"data":[]}"#.to_string())
+            } else if line.starts_with("POST /forgejo/api/v1/user/repos ") {
+                (
+                    "422 Unprocessable Entity",
+                    None,
+                    r#"{"message":"[Name]: Required"}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let sub_base = format!("{base}forgejo/");
+        let client = ForgejoClient::new(&sub_base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.root_url_status, RootUrlStatus::Mismatch);
+        assert_eq!(report.server_root_url.as_deref(), Some(base.as_str()));
+
+        // (f) 403 (no read:user): read ROOT_URL from the error JSON's `url` field.
+        let (base, log) = serve_with_location(|line, base| {
+            if let Some((status, body)) = version_and_search(line) {
+                (status, None, body)
+            } else if line.starts_with("GET /api/v1/user ") {
+                (
+                    "403 Forbidden",
+                    None,
+                    format!(
+                        r#"{{"message":"token does not have at least one of required scope(s): [read:user]","url":"{base}api/swagger"}}"#
+                    ),
+                )
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.root_url_status, RootUrlStatus::Ok);
+        assert_eq!(report.server_root_url.as_deref(), Some(base.as_str()));
+        assert!(!log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("openid-configuration")));
+
+        let (base, _) = serve_with_location(|line, _| {
+            if let Some((status, body)) = version_and_search(line) {
+                (status, None, body)
+            } else if line.starts_with("GET /api/v1/user ") {
+                (
+                    "403 Forbidden",
+                    None,
+                    r#"{"message":"token does not have at least one of required scope(s): [read:user]","url":"http://100.64.0.10:3000/api/swagger"}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.root_url_status, RootUrlStatus::Mismatch);
+        assert_eq!(
+            report.server_root_url.as_deref(),
+            Some("http://100.64.0.10:3000/")
+        );
+        assert!(report
+            .problems
+            .iter()
+            .any(|p| p.contains("http://100.64.0.10:3000/") && p.contains(&base)));
+
+        // (g) Unreadable from anywhere (no html_url, no swagger url, openid returns 404).
+        let (base, _) = serve_with_location(|line, _| {
+            if let Some((status, body)) = version_and_search(line) {
+                (status, None, body)
+            } else if line.starts_with("GET /api/v1/user ") {
+                ("200 OK", None, r#"{"login":"alice"}"#.to_string())
+            } else if line.starts_with("POST /api/v1/user/repos ") {
+                (
+                    "422 Unprocessable Entity",
+                    None,
+                    r#"{"message":"[Name]: Required"}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.root_url_status, RootUrlStatus::Unknown);
+        assert_eq!(report.server_root_url, None);
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("確かめられませんでした")));
+
+        // (h) Auxiliary openid-configuration sends NO token and never follows redirects.
+        let (other_base, other_log) = serve(|_| ("200 OK", r#"{"issuer":"http://evil/"}"#.into()));
+        let redirect_target = format!("{other_base}.well-known/openid-configuration");
+        let (base, log) = serve_with_location(move |line, _| {
+            if let Some((status, body)) = version_and_search(line) {
+                (status, None, body)
+            } else if line.starts_with("GET /api/v1/user ") {
+                ("200 OK", None, r#"{"login":"alice"}"#.to_string())
+            } else if line.starts_with("POST /api/v1/user/repos ") {
+                (
+                    "422 Unprocessable Entity",
+                    None,
+                    r#"{"message":"[Name]: Required"}"#.to_string(),
+                )
+            } else if line.starts_with("GET /.well-known/openid-configuration ") {
+                ("302 Found", Some(redirect_target.clone()), String::new())
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.root_url_status, RootUrlStatus::Unknown);
+        assert!(
+            other_log.lock().unwrap().is_empty(),
+            "redirect from openid-configuration must never be followed"
+        );
+        let seen = log.lock().unwrap();
+        let openid_req = seen
+            .iter()
+            .find(|r| r.starts_with("GET /.well-known/openid-configuration "))
+            .expect("openid fallback should be queried once");
+        assert!(
+            !openid_req.to_ascii_lowercase().contains("authorization:"),
+            "openid-configuration must not carry Authorization header: {openid_req}"
+        );
+        assert!(
+            !openid_req.contains("SECRET")
+                && !openid_req.contains(&base64(b"alice:tok-SECRET-123")),
+            "openid-configuration must not carry token: {openid_req}"
+        );
+
+        // And when openid-configuration returns 200 with issuer, it is read without sending the token.
+        let (base, log) = serve_with_location(|line, _| {
+            if let Some((status, body)) = version_and_search(line) {
+                (status, None, body)
+            } else if line.starts_with("GET /api/v1/user ") {
+                ("200 OK", None, r#"{"login":"alice"}"#.to_string())
+            } else if line.starts_with("POST /api/v1/user/repos ") {
+                (
+                    "422 Unprocessable Entity",
+                    None,
+                    r#"{"message":"[Name]: Required"}"#.to_string(),
+                )
+            } else if line.starts_with("GET /.well-known/openid-configuration ") {
+                (
+                    "200 OK",
+                    None,
+                    r#"{"issuer":"http://192.168.1.20:3000/"}"#.to_string(),
+                )
+            } else {
+                ("404 Not Found", None, "{}".to_string())
+            }
+        });
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let report = client.check_access("alice");
+        assert_eq!(report.root_url_status, RootUrlStatus::Mismatch);
+        assert_eq!(
+            report.server_root_url.as_deref(),
+            Some("http://192.168.1.20:3000/")
+        );
+        let seen = log.lock().unwrap();
+        let openid_req = seen
+            .iter()
+            .find(|r| r.starts_with("GET /.well-known/openid-configuration "))
+            .unwrap();
+        assert!(!openid_req.to_ascii_lowercase().contains("authorization:"));
     }
 
     #[test]

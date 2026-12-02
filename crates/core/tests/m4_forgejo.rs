@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use vcc_git_sync::engine::EngineOptions;
-use vcc_git_sync::forgejo::{ForgejoClient, Secret, ServerApi};
+use vcc_git_sync::forgejo::{ForgejoClient, RootUrlStatus, Secret, ServerApi};
 use vcc_git_sync::onboard::{
     clone_project, list_server_projects, onboard, prepare, CloneRequest, OnboardRequest,
 };
@@ -94,6 +94,7 @@ fn forgejo_import_list_and_clone_when_configured() {
     assert!(access.ok(), "{access:?}");
     assert_eq!(access.can_create_repository, Some(true), "{access:?}");
     assert_eq!(access.can_write_repository, Some(true), "{access:?}");
+    assert_eq!(access.root_url_status, RootUrlStatus::Ok, "{access:?}");
     let name = format!("m4-e2e-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
 
     // A repository-only token is stopped by the plan, before any change.
@@ -103,6 +104,7 @@ fn forgejo_import_list_and_clone_when_configured() {
         assert_eq!(access.token_valid, Some(true), "{access:?}");
         assert_eq!(access.can_create_repository, Some(false), "{access:?}");
         assert_eq!(access.can_write_repository, Some(true), "{access:?}");
+        assert_eq!(access.root_url_status, RootUrlStatus::Ok, "{access:?}");
         assert!(
             access
                 .problems

@@ -473,17 +473,28 @@ function renderToken(state) {
     .filter(Boolean).join("\n");
 }
 
-// What registering found out: reachability, the token, and its scopes.
+// What registering found out: reachability, the token, its scopes, and ROOT_URL.
 function checkText(check) {
   if (!check) return "";
   const lines = [];
   if (check.reachable && check.token_valid && !(check.problems || []).length) {
-    lines.push(check.can_create_repository
+    const base = check.can_create_repository
       ? "サーバーに届き、トークンが有効で、取り込み（リポジトリの作成）と同期に要る権限があることを確かめました。"
-      : "サーバーに届き、トークンが有効なことを確かめました。");
+      : "サーバーに届き、トークンが有効なことを確かめました。";
+    const rootOk = check.root_url_status === "ok"
+      ? "サーバーのアドレスの設定も合っています。"
+      : "";
+    lines.push(base + rootOk);
   }
   for (const problem of check.problems || []) lines.push(`要対応：${problem}`);
-  for (const note of check.notes || []) lines.push(`未確認：${note}`);
+  const notes = [...(check.notes || [])];
+  if (
+    check.root_url_status === "unknown"
+    && !notes.some((note) => note.includes("FORGEJO_ROOT_URL"))
+  ) {
+    notes.push("サーバーのアドレスの設定（FORGEJO_ROOT_URL）は確かめられませんでした。");
+  }
+  for (const note of notes) lines.push(`未確認：${note}`);
   return lines.join("\n");
 }
 
