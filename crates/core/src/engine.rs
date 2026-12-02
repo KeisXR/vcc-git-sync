@@ -46,6 +46,10 @@ const DISK_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
 /// How long a detached Unity launch watches for an immediate failure.
 const UNITY_EARLY_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Said once per report when this PC's lock could not be released yet.
+const RELEASE_PENDING_TEXT: &str =
+    "ロックの解放は未完了です。サーバーにつながったときにやり直します。";
+
 pub use crate::git_ops::UnityProbe;
 
 mod restore;
@@ -2082,22 +2086,20 @@ impl Engine {
                 report.release_oid.clear();
                 report.lock_oid.clear();
                 report.lock_state = "free".to_string();
-                report.messages.push("ロックを解放した。".to_string());
+                report.messages.push("ロックを解放しました。".to_string());
             }
             Err(err) if offline_text(&err) => {
                 report.release_pending = true;
                 report.release_oid = expect;
                 report.lock_state = "mine".to_string();
-                report
-                    .messages
-                    .push("ロック解放は未完了。再接続時にやり直す。".to_string());
+                report.messages.push(RELEASE_PENDING_TEXT.to_string());
             }
             Err(err) => {
                 report.release_pending = false;
                 report.lock_temporary = false;
-                report
-                    .messages
-                    .push(format!("解放はしなかった。他のロックは消さない: {err}"));
+                report.messages.push(format!(
+                    "ロックは解放しませんでした。ほかのロックは消しません: {err}"
+                ));
             }
         }
         Ok(())
@@ -2113,11 +2115,9 @@ impl Engine {
             if !report
                 .messages
                 .iter()
-                .any(|message| message.contains("ロック解放は未完了"))
+                .any(|message| message == RELEASE_PENDING_TEXT)
             {
-                report
-                    .messages
-                    .push("ロック解放は未完了。再接続時にやり直す。".to_string());
+                report.messages.push(RELEASE_PENDING_TEXT.to_string());
             }
             self.persist_from(report, false, false)?;
         }

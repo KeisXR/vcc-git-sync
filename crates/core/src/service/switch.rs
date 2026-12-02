@@ -23,8 +23,9 @@
 //! server data.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -313,7 +314,7 @@ impl AppService {
             Ok(report) => (resume_text(&report), Some(report)),
             Err(err) => (
                 format!(
-                    "同期オンを記録しました。再開前の確認は完了していません（{err}）。常駐アプリが続けて試します。"
+                    "同期オンを記録しました。再開前の確認は完了していません（{err}）。自動同期が続けて試します。"
                 ),
                 None,
             ),
@@ -367,12 +368,35 @@ impl AppService {
     }
 }
 
-/// The resident app's retry loop for releases left pending by a switch-off.
+/// The retry loop for releases left pending by a switch-off, for a host that
+/// keeps one service for the life of the process. It never ends and keeps
+/// `service` alive; use [`spawn_off_retry_loop_until`] when the host can
+/// turn sync off.
 pub fn spawn_off_retry_loop(service: Arc<AppService>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(service.settings().retry());
         let _ = service.retry_off_releases();
     });
+}
+
+/// [`AppService::retry_off_releases`] every `retry_seconds`, until `stop`
+/// receives a message or its sender is dropped, or the service is gone.
+/// Holds only a weak reference between rounds, so dropping the host's
+/// `Arc` ends the loop at its next wake-up; a wait is cut short by `stop`.
+pub fn spawn_off_retry_loop_until(service: Weak<AppService>, stop: Receiver<()>) -> JoinHandle<()> {
+    std::thread::spawn(move || loop {
+        let Some(wait) = service.upgrade().map(|service| service.settings().retry()) else {
+            return;
+        };
+        match stop.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let Some(service) = service.upgrade() else {
+            return;
+        };
+        let _ = service.retry_off_releases();
+    })
 }
 
 /// One push, and when the remote moved first, one pull then one push, like the syncer.
@@ -562,6 +586,79 @@ mod tests {
             assert!(text.contains("直してください"), "{phase}: {text}");
             assert!(!text.contains("vrc-get"), "{phase}: {text}");
         }
+    }
+
+    /// A service whose config lives in a fresh temp folder with
+    /// `retry_seconds = 1` (no projects, so a retry round touches nothing).
+    fn quick_service(tag: &str) -> (Arc<AppService>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "vcc-git-sync-off-retry-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        crate::autosync::AutoSettings {
+            retry_seconds: 1,
+            ..Default::default()
+        }
+        .save(&config)
+        .unwrap();
+        let service = AppService::new(
+            crate::registry::RegistryOptions {
+                config_path: config,
+                vcc_root: dir.join("vcc"),
+            },
+            PathBuf::new(),
+        );
+        (Arc::new(service), dir)
+    }
+
+    fn joins_within(join: JoinHandle<()>, limit: Duration) -> bool {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = join.join();
+            let _ = done.send(());
+        });
+        finished.recv_timeout(limit).is_ok()
+    }
+
+    #[test]
+    fn the_stoppable_off_retry_loop_ends_when_its_sender_is_dropped() {
+        let (service, dir) = quick_service("sender");
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let join = spawn_off_retry_loop_until(Arc::downgrade(&service), stopped);
+        // Let it run a couple of rounds. Between rounds it holds no strong
+        // reference (it upgrades only for a moment during one).
+        std::thread::sleep(Duration::from_millis(2500));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&service) != 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&service), 1);
+        assert!(!join.is_finished());
+        drop(stop);
+        assert!(joins_within(join, Duration::from_secs(5)));
+        // A message stops it too, in the middle of a long wait.
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let join = spawn_off_retry_loop_until(Arc::downgrade(&service), stopped);
+        stop.send(()).unwrap();
+        assert!(joins_within(join, Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_stoppable_off_retry_loop_ends_when_the_service_is_gone() {
+        let (service, dir) = quick_service("service");
+        let (_stop, stopped) = std::sync::mpsc::channel::<()>();
+        let join = spawn_off_retry_loop_until(Arc::downgrade(&service), stopped);
+        drop(service);
+        // Ends at its next wake-up (retry_seconds = 1), sender still alive.
+        assert!(joins_within(join, Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

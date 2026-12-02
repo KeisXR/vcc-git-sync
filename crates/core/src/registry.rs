@@ -56,12 +56,11 @@ const RELOCATE_OTHER_REMOTE: &str =
     "新しい場所の origin が設定の remote と違います。別のプロジェクトなので付け替えません。";
 const RELOCATE_OTHER_ID: &str = "新しい場所の .vcc-git-sync/project.json の project_id が設定と違います（または読めません）。別のプロジェクトなので付け替えません。";
 const RELOCATED: &str = "新しい場所を記録しました。元の場所の行を付け替えただけで、ファイルとサーバーのデータは消していません。";
-const OFF_ONLY: &str =
-    "オフにすると常駐アプリの自動同期を止めます。ファイル、.git、リモートは消しません。";
-const ON_ONLY: &str = "常駐アプリでオンにすると、変更の自動送信と定期的な取得を始めます。";
-const ALREADY_ON: &str = "すでに同期オンです。常駐アプリが自動同期します。";
+const OFF_ONLY: &str = "オフにすると自動同期を止めます。ファイル、.git、リモートは消しません。";
+const ON_ONLY: &str = "オンにすると、変更の自動送信と定期的な取得を始めます。";
+const ALREADY_ON: &str = "すでに同期オンです。アプリが動いている間、自動で同期します。";
 const ALREADY_OFF: &str = "すでにオフです。設定は書きません。";
-const TURNED_ON: &str = "同期オンを記録しました。常駐アプリが自動同期します。";
+const TURNED_ON: &str = "同期オンを記録しました。アプリが動いている間、自動で同期します。";
 const TURNED_OFF: &str = "同期オフを記録しました。ファイルも .git も消していません。";
 const ADDED: &str = "手動追加を記録しました。スイッチはオフです。";
 const ALREADY_ADDED: &str = "すでに手動追加されています。";
@@ -616,7 +615,7 @@ pub fn tray_summary(projects: &[ProjectRow]) -> TraySummary {
     } else {
         TraySummary {
             label: format!("同期オン {enabled_count} 件"),
-            detail: "常駐アプリが変更を自動で送り、定期的に取得します。".to_string(),
+            detail: "変更を自動で送り、定期的に取得します。".to_string(),
             enabled_count,
         }
     }
@@ -919,7 +918,7 @@ fn finish_row(draft: RowDraft<'_>) -> ProjectRow {
     } else if !folder_exists {
         ("missing", "フォルダが見つかりません")
     } else if enabled {
-        ("enabled", "同期オン（常駐アプリで自動同期）")
+        ("enabled", "同期オン（自動同期）")
     } else if facts.onboard == Some("retry") {
         if facts.journal_state.as_deref() == Some(crate::onboard::STATE_ABANDONED) {
             ("onboarding", "取り込みを中止（スイッチで再開できます）")

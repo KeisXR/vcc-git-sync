@@ -155,7 +155,13 @@ pub enum NoticeKind {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SyncNotice {
+    /// The folder name, for display. When the project could not be started
+    /// it is the whole path, as before.
     pub project: String,
+    /// The project folder, spelled like the registry row's `path` and
+    /// [`ProjectStatus::path`], so an embedder can find the row even when
+    /// two projects share a folder name. Added 2026-12-03.
+    pub path: String,
     pub kind: NoticeKind,
     pub title: String,
     pub message: String,
@@ -207,6 +213,10 @@ pub struct ProjectSyncer {
     was_unity: bool,
     announced: Option<(NoticeKind, String)>,
     status: ProjectStatus,
+    /// [`Self::wake`] was called and has not acted yet (Unity still open).
+    woken: bool,
+    /// The next Unity check reads the process list afresh (set by a wake).
+    fresh_probe: bool,
 }
 
 impl ProjectSyncer {
@@ -260,6 +270,8 @@ impl ProjectSyncer {
             was_unity: false,
             announced: None,
             status,
+            woken: false,
+            fresh_probe: false,
         })
     }
 
@@ -307,10 +319,24 @@ impl ProjectSyncer {
         show_resolved(&mut self.status);
     }
 
+    /// Look at the project now instead of waiting (an editor plugin said
+    /// Unity just closed or opened, or the user asked). The next tick reads
+    /// the process list afresh and, once Unity is closed, runs the normal
+    /// cycle at once: the remaining quiet time, the pull interval and the
+    /// retry wait are skipped, nothing else. Unity detection, the engine
+    /// lock and a pause still decide; a paused project only has its pause
+    /// re-checked (read-only). While Unity is open the wake stays pending
+    /// and acts on the first tick after it closed.
+    pub fn wake(&mut self) {
+        self.woken = true;
+        self.fresh_probe = true;
+    }
+
     /// Lockfile first; the process listing only adds evidence. Without a
     /// monitor this is the old rule: lockfile or the injected probe.
     fn observe_unity(&mut self) -> UnityVerdict {
         let lockfile = unity_lockfile_present(&self.path);
+        let fresh = std::mem::take(&mut self.fresh_probe);
         let changed = lockfile != self.last_lockfile;
         self.last_lockfile = lockfile;
         let Some(monitor) = self.unity_monitor.clone() else {
@@ -322,7 +348,7 @@ impl ProjectSyncer {
                 (false, false) => UnityVerdict::Closed,
             };
         };
-        let freshness = if changed {
+        let freshness = if changed || fresh {
             Freshness::Fresh
         } else {
             Freshness::Within(IDLE_TTL)
@@ -414,19 +440,25 @@ impl ProjectSyncer {
             self.was_unity = false;
             self.mark_dirty(now);
         }
+        let woken = std::mem::take(&mut self.woken);
         if self.paused.is_some() {
-            if now >= self.next_pull {
+            if woken || now >= self.next_pull {
                 self.next_pull = now + self.settings.pull_interval();
                 self.recheck_pause(now, &mut tick);
             }
             return tick;
         }
-        if self.retry_at.is_some_and(|at| now < at) {
+        if !woken && self.retry_at.is_some_and(|at| now < at) {
             return tick;
         }
-        let quiet = self
-            .last_change
-            .is_none_or(|at| now.duration_since(at) >= self.settings.debounce());
+        if woken && !self.dirty {
+            // Changes the watcher may not have seen go out with this cycle.
+            self.on_watch_event(now);
+        }
+        let quiet = woken
+            || self
+                .last_change
+                .is_none_or(|at| now.duration_since(at) >= self.settings.debounce());
         if self.dirty {
             if !quiet {
                 self.status.state = "waiting".to_string();
@@ -439,7 +471,7 @@ impl ProjectSyncer {
             self.handle(outcome, now, true, &mut tick);
             return tick;
         }
-        if now >= self.next_pull {
+        if woken || now >= self.next_pull {
             tick.ran.push("pull".to_string());
             let outcome = self.engine.pull();
             self.handle(outcome, now, false, &mut tick);
@@ -740,6 +772,7 @@ impl ProjectSyncer {
         self.announced = Some(marker);
         tick.notices.push(SyncNotice {
             project: self.name.clone(),
+            path: self.status.path.clone(),
             kind,
             title: title.to_string(),
             message: message.to_string(),
@@ -962,6 +995,7 @@ pub type NoticeSink = Arc<dyn Fn(SyncNotice) + Send + Sync>;
 enum Command {
     Enable(Vec<PathBuf>),
     Resolved(PathBuf),
+    Wake(PathBuf),
     Hold(PathBuf, Sender<()>),
     Unhold(PathBuf),
     Stop,
@@ -1022,6 +1056,7 @@ impl SyncHub {
                 }
                 Err(err) => (self.sink)(SyncNotice {
                     project: path.display().to_string(),
+                    path: path.display().to_string(),
                     kind: NoticeKind::Error,
                     title: "同期を開始できませんでした".to_string(),
                     message: err.to_string(),
@@ -1034,6 +1069,14 @@ impl SyncHub {
     pub fn resolved(&mut self, path: &Path, now: Instant) {
         if let Some(syncer) = self.syncers.get_mut(path) {
             syncer.resolved(now);
+        }
+    }
+
+    /// [`ProjectSyncer::wake`] for one started project. Unknown or held
+    /// paths are ignored: nothing is started by a wake.
+    pub fn wake(&mut self, path: &Path) {
+        if let Some(syncer) = self.syncers.get_mut(path) {
+            syncer.wake();
         }
     }
 
@@ -1119,6 +1162,7 @@ impl SyncHub {
                     let _ = done.send(());
                 }
                 Ok(Command::Unhold(path)) => self.unhold(&path),
+                Ok(Command::Wake(path)) => self.wake(&path),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             self.run_once(Instant::now());
@@ -1183,6 +1227,16 @@ impl HubHandle {
             set.insert(path.clone());
         }
         let _ = self.tx.send(Command::Resolved(path));
+    }
+
+    /// Ask the worker to look at one started project now
+    /// ([`ProjectSyncer::wake`]). Returns at once; the cycle runs on the
+    /// worker thread after its running tick. Unknown paths are ignored.
+    pub fn wake(&self, path: PathBuf) {
+        if self.held.lock().is_ok_and(|set| set.contains(&path)) {
+            return;
+        }
+        let _ = self.tx.send(Command::Wake(path));
     }
 
     /// Ask the worker to stop the project's syncer after the running tick.

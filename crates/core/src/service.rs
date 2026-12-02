@@ -60,7 +60,9 @@ use crate::transport::{site_key, token_transport, Transport, UNENCRYPTED_NOTICE}
 use crate::unity::{ProcessLister, SystemClock, UnityDetector, UnityMonitor};
 
 mod switch;
-pub use switch::{spawn_off_retry_loop, OffRetry, SwitchOffReport, SwitchOnReport};
+pub use switch::{
+    spawn_off_retry_loop, spawn_off_retry_loop_until, OffRetry, SwitchOffReport, SwitchOnReport,
+};
 mod restore;
 
 /// Adjusts the engine options the service builds. Tests use it to point
@@ -367,6 +369,28 @@ impl AppService {
             .unwrap_or_default()
     }
 
+    /// Ask the sync worker to look at one project now, for example when an
+    /// editor plugin says Unity just closed: the remaining quiet time and
+    /// the pull or retry wait are skipped and the normal cycle (commit, pull,
+    /// push) runs on the worker thread, with all its checks (Unity open,
+    /// engine lock, conflict pause). A paused project only has its pause
+    /// re-checked. Returns at once; the result shows in [`Self::statuses`]
+    /// and the notices. Refused for a project whose sync is not started
+    /// (off, unknown, held by a switch, or the service is stopped); nothing
+    /// is started then.
+    pub fn sync_now(&self, project: &Path) -> Result<()> {
+        let slot = self.hub.lock().map_err(|_| Error::Busy)?;
+        let handle = slot.as_ref().ok_or_else(not_started)?;
+        let path = handle
+            .statuses()
+            .into_iter()
+            .map(|status| PathBuf::from(status.path))
+            .find(|path| path == project || same_path(path, project).unwrap_or(false))
+            .ok_or_else(not_started)?;
+        handle.wake(path);
+        Ok(())
+    }
+
     pub fn tray(&self, enabled_count: usize) -> TraySummary {
         tray_for(&self.statuses(), enabled_count)
     }
@@ -421,9 +445,7 @@ impl AppService {
         {
             Ok(())
         } else {
-            Err(Error::message(
-                "このプロジェクトは同期がオンになっていません",
-            ))
+            Err(not_started())
         }
     }
 
@@ -1481,6 +1503,10 @@ impl AppService {
             }
         }
     }
+}
+
+fn not_started() -> Error {
+    Error::message("このプロジェクトは同期がオンになっていません")
 }
 
 fn row_busy() -> Error {
