@@ -906,3 +906,86 @@ fn sync_now_wakes_only_a_started_project_and_runs_on_the_worker() {
     service.stop();
     assert!(service.sync_now(&w.a).is_err());
 }
+
+#[test]
+fn restore_apply_expecting_refuses_what_the_view_did_not_show() {
+    let w = World::new();
+    // Long waits: the workers move only when woken, so PC-A does not pull
+    // PC-B's commit on its own between the view and the click.
+    AutoSettings {
+        debounce_seconds: 600,
+        pull_interval_seconds: 600,
+        retry_seconds: 600,
+        ..AutoSettings::default()
+    }
+    .save(&w.config)
+    .unwrap();
+    let service = w.service();
+    let head = |dir: &Path| {
+        let out = git(dir, &["rev-parse", "HEAD"]);
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let v1 = head(&w.a);
+    let off = service
+        .restore_apply_expecting(&w.a, &v1, &[], &v1)
+        .unwrap_err()
+        .to_string();
+    assert!(off.contains("オンになっていません"), "{off}");
+    service.start().unwrap();
+    wait_for("both projects idle", 60, || both_idle(&service));
+    put(&w.a, "mine.txt", "mine\n");
+    service.sync_now(&w.a).unwrap();
+    wait_for("PC-A to push", 60, || {
+        bare_has(&w.bare, "refs/heads/main:Assets/mine.txt")
+    });
+    service.sync_now(&w.b).unwrap();
+    wait_for("PC-B to pull", 60, || {
+        w.b.join("Assets").join("mine.txt").exists()
+    });
+    wait_for("both projects idle again", 60, || both_idle(&service));
+
+    let viewed = service.restore_view(&w.a, &v1, &[]).unwrap();
+    let viewed_head = viewed.head.clone().unwrap();
+    assert_eq!(viewed_head, head(&w.a));
+    put(&w.b, "fromb.txt", "from pc-b\n");
+    service.sync_now(&w.b).unwrap();
+    wait_for("PC-B to push", 60, || {
+        bare_has(&w.bare, "refs/heads/main:Assets/fromb.txt")
+    });
+
+    let refused = service
+        .restore_apply_expecting(&w.a, &v1, &[], &viewed_head)
+        .unwrap();
+    assert_eq!(refused.outcome, "refused", "{refused:?}");
+    assert!(
+        refused
+            .report
+            .messages
+            .iter()
+            .any(|m| m == vcc_git_sync::engine::RESTORE_SERVER_MOVED_TEXT),
+        "{refused:?}"
+    );
+    assert!(refused.commit.is_none());
+    // Taken in, not undone.
+    assert!(w.a.join("Assets").join("fromb.txt").exists());
+    assert!(w.a.join("Assets").join("mine.txt").exists());
+
+    // Looked at again and confirmed: restored, and PC-B gets it.
+    wait_for("PC-A idle after the refusal", 60, || both_idle(&service));
+    let fresh = service.restore_view(&w.a, &v1, &[]).unwrap();
+    assert_eq!(fresh.disappear, 4, "{fresh:?}");
+    let restored = service
+        .restore_apply_expecting(&w.a, &v1, &[], fresh.head.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(restored.outcome, "restored", "{restored:?}");
+    assert_eq!(restored.report.phase, "synced", "{:?}", restored.report);
+    assert_eq!(restored.plan.changes, fresh.changes);
+    assert!(!w.a.join("Assets").join("fromb.txt").exists());
+    service.sync_now(&w.b).unwrap();
+    wait_for("PC-B to get the restore", 60, || {
+        !w.b.join("Assets").join("fromb.txt").exists()
+            && !w.b.join("Assets").join("mine.txt").exists()
+    });
+    service.stop();
+}

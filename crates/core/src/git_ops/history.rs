@@ -116,6 +116,16 @@ impl Repo {
         }
     }
 
+    /// True when `older` is `newer` or one of its ancestors. Both are full ids.
+    pub(crate) fn is_ancestor(&self, older: &str, newer: &str) -> Result<bool> {
+        let out = self.run(&["merge-base", "--is-ancestor", older, newer])?;
+        match out.status {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(git_failure(out)),
+        }
+    }
+
     /// Every entry of `rev`'s tree, recursively, by path.
     pub(crate) fn tree_entries(&self, rev: &str) -> Result<BTreeMap<String, TreeEntry>> {
         let out = self.run_ok(&["ls-tree", "-r", "-z", "--full-tree", rev])?;
@@ -266,6 +276,7 @@ pub(super) fn allowed(args: &[&str]) -> bool {
             spec.strip_suffix("^{commit}").is_some_and(hex_prefix_ok)
         }
         ["merge-base", "--is-ancestor", oid, "HEAD"] => is_oid(oid),
+        ["merge-base", "--is-ancestor", older, newer] => is_oid(older) && is_oid(newer),
         ["ls-tree", "-r", "-z", "--full-tree", rev] => {
             *rev == "HEAD" || *rev == "refs/remotes/origin/main" || is_oid(rev)
         }
@@ -413,6 +424,15 @@ mod tests {
         ]));
         assert!(!allowed(&["lfs", "fetch", "origin", "--all"]));
         assert!(!allowed(&["merge-base", "--is-ancestor", "main", "HEAD"]));
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert!(allowed(&["merge-base", "--is-ancestor", oid, oid]));
+        assert!(!allowed(&["merge-base", "--is-ancestor", oid, "main"]));
+        assert!(!allowed(&[
+            "merge-base",
+            "--is-ancestor",
+            "refs/remotes/origin/main",
+            oid
+        ]));
     }
 
     #[test]

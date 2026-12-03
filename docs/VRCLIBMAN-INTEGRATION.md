@@ -14,7 +14,7 @@
 
 段階: (1) 依存を足してビルドを通し、有効化のスイッチを置く → (2) タブと、アドレス＋合言葉での登録 → (3) タブの中のプロジェクト一覧・同期の開始・サーバーからの受け取り・状態 → (4) 競合の解決・復旧・過去に戻す → (5) 有効なときだけ裏で自動同期を続ける（トレイ・閉じたときの動き）。(5) までは「窓を開いているあいだだけ同期する」。
 
-組み込みで見つかった足りない口は、2026-12-03 に追加だけで足した（`SyncNotice::path`、止められる `spawn_off_retry_loop_until`、ワーカーを起こす `AppService::sync_now`、画面に返す文から「常駐アプリ」を外す。macOS で子にだけ PATH を足す `process::use_standard_tool_dirs`。`docs/DESIGN.md` §22 の「追記（2026-12-03）組み込み先のための口」）。
+組み込みで見つかった足りない口は、2026-12-03 に追加だけで足した（`SyncNotice::path`、止められる `spawn_off_retry_loop_until`、ワーカーを起こす `AppService::sync_now`、画面に返す文から「常駐アプリ」を外す。macOS で子にだけ PATH を足す `process::use_standard_tool_dirs`。確かめた状態でだけ過去に戻す `AppService::restore_apply_expecting`（`restore_view` が返した `RestorePlan::head` を渡す。確かめたあとにこの PC の履歴が進んでいたら何もせず、戻す前の同期でほかの PC の変更を受け取ったら戻さずに断る。理由は `RESTORE_HEAD_MOVED_TEXT`・`RESTORE_SERVER_MOVED_TEXT`）。`docs/DESIGN.md` §22 の「追記（2026-12-03）組み込み先のための口」）。
 
 外したもの（使ってみてから決める）: 既存のプロジェクト画面に同期の状態を出すこと、「Unity で開く」を `AppService::launch_unity` に通すこと（§4 の 7）、単体アプリの退役と自動起動の登録の移行。
 

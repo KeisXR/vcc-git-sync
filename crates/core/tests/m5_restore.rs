@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vcc_git_sync::engine::{Engine, EngineOptions, EngineReport, UnityProbe};
+use vcc_git_sync::engine::{
+    Engine, EngineOptions, EngineReport, UnityProbe, RESTORE_HEAD_MOVED_TEXT,
+    RESTORE_SERVER_MOVED_TEXT,
+};
 use vcc_git_sync::git_ops::{init_repository, LockIdentity, Repo};
 use vcc_git_sync::sandbox::{mark_existing_sandbox, sandbox_copy};
 use vcc_git_sync::Error;
@@ -188,6 +191,25 @@ impl World {
         let v2 = rev(&self.a, "HEAD");
         assert_ne!(v1, v2);
         (v1, v2)
+    }
+
+    /// On PC-B: take in what the server has, add `Assets/<name>` with its
+    /// `.meta`, and send it. Returns the server's new `main`.
+    fn b_sends(&self, name: &str) -> String {
+        let pulled = self.b().pull().unwrap();
+        assert_eq!(pulled.phase, "synced", "{pulled:?}");
+        let assets = self.b.join("Assets");
+        fs::write(assets.join(name), "from pc-b\n").unwrap();
+        fs::write(
+            assets.join(format!("{name}.meta")),
+            format!("guid: {name}\n"),
+        )
+        .unwrap();
+        let pushed = self.b().push().unwrap();
+        assert_eq!(pushed.phase, "synced", "{pushed:?}");
+        let head = rev(&self.b, "HEAD");
+        assert_eq!(bare_main(&self.bare), head);
+        head
     }
 }
 
@@ -776,4 +798,231 @@ fn an_untracked_file_in_the_way_is_not_overwritten() {
     assert_eq!(note.outcome, "restored", "{note:?}");
     assert_eq!(read(&world.a, "Assets/note.txt"), b"note\n");
     assert_eq!(read(&world.a, CUBE), b"local, not tracked\n");
+}
+
+// A screen shows a plan, the user confirms, and the restore runs with the
+// plan's `head` (DESIGN §22, 2026-12-03). Another PC can send commits in
+// between; the restore must not go back over them without showing them.
+
+#[test]
+fn a_restore_expecting_the_viewed_head_refuses_what_another_pc_sent_since() {
+    let world = World::pushed();
+    let (v1, v2) = world.second_state();
+    let viewed = world.a().restore_plan(&v1, &[]).unwrap();
+    assert_eq!(viewed.head.as_deref(), Some(v2.as_str()));
+    assert_eq!(
+        (viewed.appear, viewed.disappear, viewed.change),
+        (2, 0, 2),
+        "{viewed:?}"
+    );
+    // PC-B sends a new file after PC-A looked.
+    let from_b = world.b_sends("fromb.txt");
+
+    let refused = world.a().restore_expecting(&v1, &[], &v2).unwrap();
+    assert_eq!(refused.outcome, "refused", "{refused:?}");
+    assert!(
+        has_message(&refused.report, RESTORE_SERVER_MOVED_TEXT),
+        "{refused:?}"
+    );
+    assert!(refused.commit.is_none());
+    assert_eq!(refused.before.as_deref(), Some(from_b.as_str()));
+    // PC-B's commit was taken in as by any pull, and nothing was undone.
+    assert_eq!(rev(&world.a, "HEAD"), from_b);
+    assert_eq!(bare_main(&world.bare), from_b, "no restore commit was sent");
+    assert_eq!(read(&world.a, "Assets/fromb.txt"), b"from pc-b\n");
+    assert_eq!(read(&world.a, "Assets/note.txt"), b"note v2\n");
+    assert_eq!(read(&world.a, PIC), PNG_2);
+    assert!(!world.a.join(CUBE).exists());
+    assert!(remote_lock(&world.url).is_none());
+    assert!(!journal(&world.a).exists());
+    // The same confirmation again: HEAD has moved, so nothing is done.
+    let again = world.a().restore_expecting(&v1, &[], &v2).unwrap();
+    assert_eq!(again.outcome, "refused", "{again:?}");
+    assert!(
+        has_message(&again.report, RESTORE_HEAD_MOVED_TEXT),
+        "{again:?}"
+    );
+    assert_eq!(rev(&world.a, "HEAD"), from_b);
+
+    // Looked at again, the plan shows PC-B's file going away too, and the
+    // restore does exactly that plan.
+    let fresh = world.a().restore_plan(&v1, &[]).unwrap();
+    assert_eq!(fresh.head.as_deref(), Some(from_b.as_str()));
+    assert_eq!(
+        (fresh.appear, fresh.disappear, fresh.change),
+        (2, 2, 2),
+        "{fresh:?}"
+    );
+    let restored = world.a().restore_expecting(&v1, &[], &from_b).unwrap();
+    assert_eq!(restored.outcome, "restored", "{restored:?}");
+    assert_eq!(restored.report.phase, "synced", "{:?}", restored.report);
+    assert_eq!(restored.plan.changes, fresh.changes);
+    assert_eq!(
+        (
+            restored.plan.appear,
+            restored.plan.disappear,
+            restored.plan.change
+        ),
+        (fresh.appear, fresh.disappear, fresh.change)
+    );
+    assert_eq!(restored.before.as_deref(), Some(from_b.as_str()));
+    let commit = restored.commit.clone().unwrap();
+    assert_eq!(bare_main(&world.bare), commit);
+    assert_eq!(rev(&world.a, "HEAD^"), from_b);
+    assert!(!world.a.join("Assets/fromb.txt").exists());
+    assert_eq!(read(&world.a, CUBE), b"cube v1\n");
+    assert_eq!(read(&world.a, PIC), PNG_1);
+    assert!(remote_lock(&world.url).is_none());
+}
+
+#[test]
+fn a_restore_expecting_sends_this_pcs_own_work_without_refusing() {
+    let world = World::pushed();
+    let (v1, v2) = world.second_state();
+    // A commit not sent yet, and an edit not committed yet. The plan lists
+    // the edit; both are this PC's own and go out before the restore.
+    fs::write(world.a.join("Assets/extra.txt"), "extra\n").unwrap();
+    fs::write(world.a.join("Assets/extra.txt.meta"), "guid: extra\n").unwrap();
+    Repo::open(&world.a)
+        .unwrap()
+        .commit_all("hand-made")
+        .unwrap();
+    let unsent = rev(&world.a, "HEAD");
+    assert_eq!(rev(&world.a, "HEAD^"), v2);
+    fs::write(world.a.join("Assets/note.txt"), "unsaved\n").unwrap();
+    let viewed = world.a().restore_plan(&v1, &[]).unwrap();
+    assert_eq!(viewed.head.as_deref(), Some(unsent.as_str()));
+    assert_eq!(viewed.uncommitted, paths(&["Assets/note.txt"]));
+
+    let restored = world.a().restore_expecting(&v1, &[], &unsent).unwrap();
+    assert_eq!(restored.outcome, "restored", "{restored:?}");
+    assert_eq!(restored.report.phase, "synced", "{:?}", restored.report);
+    assert!(restored.report.committed);
+    // The edit became a commit of its own on top of the unsent one, and
+    // both reached the server before the restore commit.
+    let before = restored.before.clone().unwrap();
+    assert_eq!(rev(&world.a, &format!("{before}^")), unsent);
+    assert_eq!(
+        git_ok(&world.a, &["show", &format!("{before}:Assets/note.txt")]),
+        "unsaved"
+    );
+    let commit = restored.commit.clone().unwrap();
+    assert_eq!(rev(&world.a, "HEAD^"), before);
+    assert_eq!(bare_main(&world.bare), commit);
+    assert_eq!(read(&world.a, "Assets/note.txt"), b"note\n");
+    assert!(!world.a.join("Assets/extra.txt").exists());
+    assert_eq!(read(&world.a, CUBE), b"cube v1\n");
+}
+
+#[test]
+fn a_restore_expecting_a_head_that_moved_since_does_nothing() {
+    let world = World::pushed();
+    let (v1, v2) = world.second_state();
+    let viewed = world.a().restore_plan(&v1, &[]).unwrap();
+    assert_eq!(viewed.head.as_deref(), Some(v2.as_str()));
+    // After the view: a commit on PC-A, an edit not committed yet, and a
+    // commit from PC-B on the server.
+    fs::write(
+        world.a.join("Assets/note.txt"),
+        "committed after the view\n",
+    )
+    .unwrap();
+    Repo::open(&world.a)
+        .unwrap()
+        .commit_all("hand-made")
+        .unwrap();
+    let moved = rev(&world.a, "HEAD");
+    fs::write(world.a.join("Assets/note.txt"), "unsaved\n").unwrap();
+    let from_b = world.b_sends("fromb.txt");
+
+    let refused = world.a().restore_expecting(&v1, &[], &v2).unwrap();
+    assert_eq!(refused.outcome, "refused", "{refused:?}");
+    assert!(
+        has_message(&refused.report, RESTORE_HEAD_MOVED_TEXT),
+        "{refused:?}"
+    );
+    assert!(refused.commit.is_none());
+    assert!(refused.report.steps.is_empty(), "{:?}", refused.report);
+    assert!(!refused.report.committed);
+    assert_eq!(refused.before.as_deref(), Some(moved.as_str()));
+    // Nothing was committed, fetched or sent.
+    assert_eq!(rev(&world.a, "HEAD"), moved);
+    assert_eq!(
+        rev(&world.a, "refs/remotes/origin/main"),
+        v2,
+        "the server was not asked"
+    );
+    assert_eq!(read(&world.a, "Assets/note.txt"), b"unsaved\n");
+    assert_eq!(
+        git_ok(&world.a, &["status", "--porcelain"]),
+        "M Assets/note.txt"
+    );
+    assert!(!world.a.join("Assets/fromb.txt").exists());
+    assert_eq!(bare_main(&world.bare), from_b);
+    assert!(remote_lock(&world.url).is_none());
+    assert!(!journal(&world.a).exists());
+
+    // An id that is not a full commit id is an error, also before anything.
+    let err = world.a().restore_expecting(&v1, &[], &v2[..7]).unwrap_err();
+    assert!(err.to_string().contains("戻していません"), "{err}");
+    assert_eq!(rev(&world.a, "HEAD"), moved);
+    assert_eq!(rev(&world.a, "refs/remotes/origin/main"), v2);
+}
+
+#[test]
+fn a_partial_restore_expecting_is_refused_by_any_commit_sent_since() {
+    let world = World::pushed();
+    let (v1, v2) = world.second_state();
+    let only = paths(&[CUBE]);
+    let viewed = world.a().restore_plan(&v1, &only).unwrap();
+    assert_eq!(viewed.head.as_deref(), Some(v2.as_str()));
+    // PC-B's file is outside the chosen paths. The rule is the same as for
+    // the whole project: the server had something the plan was not made on.
+    let from_b = world.b_sends("fromb.txt");
+    let refused = world.a().restore_expecting(&v1, &only, &v2).unwrap();
+    assert_eq!(refused.outcome, "refused", "{refused:?}");
+    assert!(
+        has_message(&refused.report, RESTORE_SERVER_MOVED_TEXT),
+        "{refused:?}"
+    );
+    assert!(!world.a.join(CUBE).exists());
+    assert_eq!(rev(&world.a, "HEAD"), from_b);
+    assert_eq!(bare_main(&world.bare), from_b);
+
+    let fresh = world.a().restore_plan(&v1, &only).unwrap();
+    assert_eq!(fresh.changes, viewed.changes);
+    let restored = world.a().restore_expecting(&v1, &only, &from_b).unwrap();
+    assert_eq!(restored.outcome, "restored", "{restored:?}");
+    assert_eq!(restored.report.phase, "synced", "{:?}", restored.report);
+    assert_eq!(read(&world.a, CUBE), b"cube v1\n");
+    assert_eq!(read(&world.a, "Assets/fromb.txt"), b"from pc-b\n");
+    assert_eq!(bare_main(&world.bare), restored.commit.unwrap());
+}
+
+#[test]
+fn a_plain_restore_still_goes_back_over_what_its_own_sync_took_in() {
+    // The behaviour of restore() (and AppService::restore_apply), unchanged:
+    // it plans again after the sync, so commits the sync took in are undone
+    // too although the plan shown before did not list them. Nothing is lost:
+    // they stay in the history, and `before` names the state to go back to.
+    let world = World::pushed();
+    let (v1, v2) = world.second_state();
+    let viewed = world.a().restore_plan(&v1, &[]).unwrap();
+    assert_eq!(viewed.head.as_deref(), Some(v2.as_str()));
+    assert_eq!(viewed.disappear, 0, "{viewed:?}");
+    let from_b = world.b_sends("fromb.txt");
+
+    let restored = world.a().restore(&v1, &[], true).unwrap();
+    assert_eq!(restored.outcome, "restored", "{restored:?}");
+    assert_eq!(restored.report.phase, "synced", "{:?}", restored.report);
+    assert_eq!(restored.plan.head.as_deref(), Some(from_b.as_str()));
+    assert_eq!(restored.plan.disappear, 2, "{:?}", restored.plan);
+    assert_eq!(restored.before.as_deref(), Some(from_b.as_str()));
+    assert!(!world.a.join("Assets/fromb.txt").exists());
+    let main = bare_main(&world.bare);
+    assert_eq!(Some(main.clone()), restored.commit);
+    assert!(
+        is_ancestor(&world.a, &from_b, &main),
+        "PC-B's commit is kept"
+    );
 }

@@ -538,6 +538,11 @@ enum SyncAction {
         /// Required before the worktree changes.
         #[arg(long)]
         confirm: bool,
+        /// Restore only if HEAD is still this full id (the "比べたいまの状態"
+        /// that the preview printed) and the server has nothing newer.
+        /// Otherwise nothing is restored. Needs --confirm.
+        #[arg(long, value_name = "OID", requires = "confirm")]
+        expect_head: Option<String>,
         #[arg(long)]
         remote: Option<String>,
         #[arg(long)]
@@ -1814,6 +1819,7 @@ fn dispatch_sync(repo: &Repo, action: SyncAction, json: bool) -> vcc_git_sync::R
             commit,
             paths,
             confirm,
+            expect_head,
             remote,
             install_id,
             host,
@@ -1821,7 +1827,10 @@ fn dispatch_sync(repo: &Repo, action: SyncAction, json: bool) -> vcc_git_sync::R
             lock,
         } => {
             let engine = open_engine(repo, remote, install_id, host, extras(vrc_get, None, lock))?;
-            let report = engine.restore(&commit, &paths, confirm)?;
+            let report = match &expect_head {
+                Some(head) => engine.restore_expecting(&commit, &paths, head)?,
+                None => engine.restore(&commit, &paths, confirm)?,
+            };
             emit(json, &report, || print_restore(&report));
             return restore_exit(&report);
         }
@@ -2387,6 +2396,9 @@ fn print_restore_plan(plan: &RestorePlan) {
         "いまと比べて: 増える {} 件、減る {} 件、変わる {} 件",
         plan.appear, plan.disappear, plan.change
     );
+    if let Some(head) = &plan.head {
+        println!("比べたいまの状態: {head}（--expect-head に渡せます）");
+    }
     const SHOWN: usize = 40;
     for item in plan.changes.iter().take(SHOWN) {
         println!("  {}: {}", item.change, item.path);
@@ -2871,6 +2883,45 @@ mod parse_tests {
             }
             other => panic!("{other:?}"),
         }
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let expecting = Cli::try_parse_from([
+            "vcc-git-sync",
+            "sync",
+            "--repo",
+            "sandbox",
+            "restore",
+            "0123abc",
+            "--confirm",
+            "--expect-head",
+            head,
+        ])
+        .unwrap();
+        match expecting.command {
+            Command::Sync { action, .. } => match *action {
+                SyncAction::Restore {
+                    confirm,
+                    expect_head,
+                    ..
+                } => {
+                    assert!(confirm);
+                    assert_eq!(expect_head.as_deref(), Some(head));
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        // --expect-head is for a confirmed restore only.
+        assert!(Cli::try_parse_from([
+            "vcc-git-sync",
+            "sync",
+            "--repo",
+            "sandbox",
+            "restore",
+            "0123abc",
+            "--expect-head",
+            head,
+        ])
+        .is_err());
         let history = Cli::try_parse_from([
             "vcc-git-sync",
             "sync",
