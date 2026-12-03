@@ -55,7 +55,7 @@ pub use crate::git_ops::UnityProbe;
 mod restore;
 pub use restore::{
     HistoryEntry, HistoryFile, HistoryReport, RestoreChange, RestorePlan, RestoreReport,
-    HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT,
+    HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, RESTORE_HEAD_MOVED_TEXT, RESTORE_SERVER_MOVED_TEXT,
 };
 
 #[derive(Clone)]

@@ -24,6 +24,13 @@
 //!    usual pull.
 //! 4. `vrc-get resolve` runs when `Packages/*.json` changed, as after a pull.
 //!
+//! Step 1 can take in commits another PC sent after the plan was shown, and
+//! [`Engine::restore`] then plans again and goes back over them too. A screen
+//! that showed a plan calls [`Engine::restore_expecting`] with that plan's
+//! `head` instead (DESIGN §22, 2026-12-03): nothing is done when `HEAD` has
+//! moved since, and nothing is restored when the server had commits the plan
+//! did not include.
+//!
 //! Untracked folders (`Library`, VPM packages under `Packages/`) are not
 //! touched: Git only writes tracked paths, and a path that would land on an
 //! untracked file is refused before anything changes.
@@ -43,6 +50,15 @@ pub const HISTORY_DEFAULT_LIMIT: u32 = 20;
 pub const HISTORY_MAX_LIMIT: u32 = 200;
 /// Paths shown per history entry.
 const MAIN_FILES: usize = 5;
+
+/// Why [`Engine::restore_expecting`] did nothing: `HEAD` is not the one the
+/// confirmed plan was made for.
+pub const RESTORE_HEAD_MOVED_TEXT: &str = "確認したあとに履歴が進んだため、戻していません。もう一度、何が変わるかを確かめてから戻してください。";
+
+/// Why [`Engine::restore_expecting`] did not restore after the sync: the
+/// server's `main` had commits the confirmed plan did not include. They were
+/// taken in like in any pull.
+pub const RESTORE_SERVER_MOVED_TEXT: &str = "確認したあとに、ほかの PC の変更を受け取りました。戻していません。もう一度、何が変わるかを確かめてから戻してください。";
 
 /// One page of `main`'s history, newest first.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -234,7 +250,30 @@ impl Engine {
     /// Go back to `target` (or only `paths` of it) as a new commit. Without
     /// `confirm` this is [`Self::restore_plan`] with `outcome: preview`.
     pub fn restore(&self, target: &str, paths: &[String], confirm: bool) -> Result<RestoreReport> {
-        self.with_lock(|engine| engine.restore_inner(target, paths, confirm))
+        self.with_lock(|engine| engine.restore_inner(target, paths, confirm, None))
+    }
+
+    /// [`Self::restore`] with `confirm`, but only on the state the confirmed
+    /// plan was made for. `expected_head` is that plan's
+    /// [`RestorePlan::head`] (a full commit id).
+    ///
+    /// `refused` with [`RESTORE_HEAD_MOVED_TEXT`], before anything is
+    /// committed or fetched, when `HEAD` is not `expected_head`. After the
+    /// usual sync has fetched, and before this PC sends anything, `refused`
+    /// with [`RESTORE_SERVER_MOVED_TEXT`] when the server's `main` is not
+    /// `expected_head` or one of its ancestors: the server had commits the
+    /// plan did not show, and they were taken in as by any pull. This PC's
+    /// own commits (uncommitted work recorded by the sync, earlier unsent
+    /// commits) are not on the server and do not refuse it. Otherwise it is
+    /// [`Self::restore`]. An `expected_head` that is not a full id is an error.
+    pub fn restore_expecting(
+        &self,
+        target: &str,
+        paths: &[String],
+        expected_head: &str,
+    ) -> Result<RestoreReport> {
+        let expected = expected_oid(expected_head)?;
+        self.with_lock(|engine| engine.restore_inner(target, paths, true, Some(&expected)))
     }
 
     fn target_commit(&self, spec: &str) -> Result<String> {
@@ -433,7 +472,22 @@ impl Engine {
         ))
     }
 
-    fn restore_inner(&self, spec: &str, paths: &[String], confirm: bool) -> Result<RestoreReport> {
+    /// The server's `main` as last fetched has a commit `expected` does not
+    /// have. False when there is no `origin/main`.
+    fn server_beyond(&self, expected: &str) -> Result<bool> {
+        match self.repo.try_rev_parse("refs/remotes/origin/main")? {
+            Some(origin) => Ok(!self.repo.is_ancestor(&origin, expected)?),
+            None => Ok(false),
+        }
+    }
+
+    fn restore_inner(
+        &self,
+        spec: &str,
+        paths: &[String],
+        confirm: bool,
+        expected_head: Option<&str>,
+    ) -> Result<RestoreReport> {
         let mut report = EngineReport::new("restore");
         self.hydrate(&mut report);
         let target = self.target_commit(spec)?;
@@ -461,10 +515,29 @@ impl Engine {
         if let Some(stopped) = self.pre_check(&mut report)? {
             return Ok(refused(stopped, plan, None));
         }
+        // The confirmed plan was made on `expected_head`. When HEAD moved
+        // since, stop before anything is committed or fetched.
+        if let Some(expected) = expected_head {
+            if self.repo.try_rev_parse("HEAD")?.as_deref() != Some(expected) {
+                self.fill_refs(&mut report)?;
+                report.phase = self.load_persisted().phase;
+                return Ok(refused(report, plan, Some(RESTORE_HEAD_MOVED_TEXT)));
+            }
+        }
         self.ensure_disk()?;
 
         // 1. The usual sync, so the state just before the restore is on the server.
         let mut synced = self.pull_inner(false)?;
+        // What the server had must already be in the confirmed plan. Checked
+        // before this PC sends anything (its own commits are not on
+        // origin/main yet, so they do not count) and before the lock. When
+        // the sync stopped, its own reason is given below.
+        if let Some(expected) = expected_head {
+            let goes_on = synced.phase == "pending-push" || !stops_restore(&synced.phase);
+            if goes_on && self.server_beyond(expected)? {
+                return Ok(refused(synced, plan, Some(RESTORE_SERVER_MOVED_TEXT)));
+            }
+        }
         // pull leaves this PC's own commits as `pending-push`; push sends them.
         let unsent = synced.ahead > 0 || synced.unpushed > 0 || synced.phase == "pending-push";
         if unsent && (synced.phase == "pending-push" || !stops_restore(&synced.phase)) {
@@ -700,6 +773,18 @@ impl Engine {
             detail: format!("target {target} before {before}"),
         };
         write_json(&self.journal_path(), &journal)
+    }
+}
+
+/// The `head` of a confirmed plan: a full commit id (40 or 64 hex digits).
+fn expected_oid(text: &str) -> Result<String> {
+    let oid = text.trim().to_ascii_lowercase();
+    if (oid.len() == 40 || oid.len() == 64) && oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(oid)
+    } else {
+        Err(Error::message(
+            "確認したときの状態の id が正しくありません（40 桁か 64 桁の16進）。戻していません。",
+        ))
     }
 }
 
@@ -1013,6 +1098,24 @@ mod tests {
         assert!(selected.contains("Assets/A/x.prefab"));
         let mut selected = BTreeSet::new();
         assert!(!select("Assets/None", &now, &then, &mut selected));
+    }
+
+    #[test]
+    fn the_expected_head_is_a_full_commit_id() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(expected_oid(sha1).unwrap(), sha1);
+        assert_eq!(
+            expected_oid(&format!(" {} \n", sha1.to_uppercase())).unwrap(),
+            sha1
+        );
+        let sha256 = "a".repeat(64);
+        assert_eq!(expected_oid(&sha256).unwrap(), sha256);
+        // Short ids, names and empty text are not a confirmed plan's head.
+        for bad in ["", "0123abc", &sha1[..39], "HEAD", "main", &"g".repeat(40)] {
+            let err = expected_oid(bad).unwrap_err();
+            assert!(err.to_string().contains("戻していません"), "{bad}: {err}");
+        }
+        assert!(expected_oid(&format!("{sha1}0")).is_err());
     }
 
     #[test]

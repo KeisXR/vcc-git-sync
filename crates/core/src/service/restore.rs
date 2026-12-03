@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use super::{plain, row_busy, unity_open, AppService};
-use crate::engine::{HistoryReport, RestorePlan, RestoreReport};
+use crate::engine::{Engine, HistoryReport, RestorePlan, RestoreReport};
 use crate::error::Result;
 
 impl AppService {
@@ -44,15 +44,39 @@ impl AppService {
         target: &str,
         paths: &[String],
     ) -> Result<RestoreReport> {
+        self.restore_with(project, |engine| engine.restore(target, paths, true))
+    }
+
+    /// [`Self::restore_apply`], but only on the state the user confirmed:
+    /// `expected_head` is the `head` of the [`RestorePlan`] that
+    /// [`Self::restore_view`] returned. `outcome: refused` (nothing done)
+    /// when this PC's history moved since, and `refused` before anything is
+    /// sent or restored when the sync takes in another PC's commits the plan
+    /// did not show (they stay taken in). See [`Engine::restore_expecting`].
+    pub fn restore_apply_expecting(
+        &self,
+        project: &Path,
+        target: &str,
+        paths: &[String],
+        expected_head: &str,
+    ) -> Result<RestoreReport> {
+        self.restore_with(project, |engine| {
+            engine.restore_expecting(target, paths, expected_head)
+        })
+    }
+
+    fn restore_with(
+        &self,
+        project: &Path,
+        run: impl Fn(&Engine) -> Result<RestoreReport>,
+    ) -> Result<RestoreReport> {
         let _busy = self.row_action.try_lock().map_err(|_| row_busy())?;
         self.require_started(project)?;
         if self.unity_open(project) {
             return Err(unity_open());
         }
         let engine = self.engine_for(project)?;
-        let report = self
-            .wait_engine(|| engine.restore(target, paths, true))
-            .map_err(plain)?;
+        let report = self.wait_engine(|| run(&engine)).map_err(plain)?;
         if report.report.phase == "synced" || report.report.pushed {
             self.resume(project);
         }
