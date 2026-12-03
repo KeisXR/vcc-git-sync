@@ -1342,3 +1342,69 @@ fn every_notice_names_the_project_folder() {
     assert_eq!(json["path"], gone.display().to_string());
     assert_eq!(json["project"], gone.display().to_string());
 }
+
+#[test]
+fn wakes_queued_during_a_cycle_give_one_cycle_not_one_each() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::mpsc::channel;
+    let w = World::new();
+    // Each tick of the syncer asks the probe once with "auto"; the engine's
+    // own checks use other step names. Armed, the probe blocks the worker
+    // in the middle of a tick until released.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let gate = Arc::new(Mutex::new((entered_tx, release_rx)));
+    let probe: vcc_git_sync::engine::UnityProbe = {
+        let ticks = ticks.clone();
+        let armed = armed.clone();
+        Arc::new(move |step: &str| {
+            if step == "auto" {
+                ticks.fetch_add(1, Ordering::SeqCst);
+                if armed.swap(false, Ordering::SeqCst) {
+                    let gate = gate.lock().unwrap();
+                    let _ = gate.0.send(());
+                    let _ = gate.1.recv();
+                }
+            }
+            false
+        })
+    };
+    let tmp_path = w.tmp.path.clone();
+    let url = w.url.clone();
+    let factory: vcc_git_sync::autosync::OptionsFactory = Arc::new(move |_: &Path| {
+        Ok(EngineOptions::new(&url, ID_B, "pc-b")
+            .disk_margin_bytes(0)
+            .vrc_get(tmp_path.join("missing-vrc-get").display().to_string())
+            .unity_probe(probe.clone()))
+    });
+    let hub = SyncHub::new(settings(), factory, Arc::new(|_: SyncNotice| {}));
+    // No tick from the poll timeout during the test: only commands tick.
+    let handle = hub.spawn(Duration::from_secs(3600));
+    handle.enable(vec![w.b.clone()]);
+    wait_for("the first cycle", 60, || {
+        handle
+            .statuses()
+            .first()
+            .is_some_and(|s| s.state == "idle" && s.last_ok.is_some())
+    });
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+
+    // One wake starts a tick, which blocks; five more queue up meanwhile.
+    armed.store(true, Ordering::SeqCst);
+    assert!(handle.wake(w.b.clone()));
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    for _ in 0..5 {
+        assert!(handle.wake(w.b.clone()));
+    }
+    release.send(()).unwrap();
+    // The blocked tick runs its woken cycle, then the five queued wakes
+    // together give exactly one more.
+    wait_for("the queued wakes to be handled", 60, || {
+        ticks.load(Ordering::SeqCst) >= 3
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(ticks.load(Ordering::SeqCst), 3);
+    handle.stop();
+}

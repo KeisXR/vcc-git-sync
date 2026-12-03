@@ -588,9 +588,9 @@ mod tests {
         }
     }
 
-    /// A service whose config lives in a fresh temp folder with
-    /// `retry_seconds = 1` (no projects, so a retry round touches nothing).
-    fn quick_service(tag: &str) -> (Arc<AppService>, PathBuf) {
+    /// A service whose config lives in a fresh temp folder with the given
+    /// `retry_seconds` (no projects, so a retry round touches nothing).
+    fn quick_service(tag: &str, retry_seconds: u64) -> (Arc<AppService>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "vcc-git-sync-off-retry-{tag}-{}-{}",
             std::process::id(),
@@ -602,7 +602,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("config.toml");
         crate::autosync::AutoSettings {
-            retry_seconds: 1,
+            retry_seconds,
             ..Default::default()
         }
         .save(&config)
@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn the_stoppable_off_retry_loop_ends_when_its_sender_is_dropped() {
-        let (service, dir) = quick_service("sender");
+        let (service, dir) = quick_service("sender", 1);
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let join = spawn_off_retry_loop_until(Arc::downgrade(&service), stopped);
         // Let it run a couple of rounds. Between rounds it holds no strong
@@ -642,9 +642,23 @@ mod tests {
         assert!(!join.is_finished());
         drop(stop);
         assert!(joins_within(join, Duration::from_secs(5)));
-        // A message stops it too, in the middle of a long wait.
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The stop cuts a long wait short: with a minute between rounds, a
+        // loop that slept the whole wait before looking at `stop` would
+        // still be waiting when the join limit runs out.
+        let (service, dir) = quick_service("sender-long", 60);
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let join = spawn_off_retry_loop_until(Arc::downgrade(&service), stopped);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!join.is_finished());
+        drop(stop);
+        assert!(joins_within(join, Duration::from_secs(5)));
+        // A message stops it too, in the middle of the wait.
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let join = spawn_off_retry_loop_until(Arc::downgrade(&service), stopped);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!join.is_finished());
         stop.send(()).unwrap();
         assert!(joins_within(join, Duration::from_secs(5)));
         let _ = std::fs::remove_dir_all(dir);
@@ -652,12 +666,66 @@ mod tests {
 
     #[test]
     fn the_stoppable_off_retry_loop_ends_when_the_service_is_gone() {
-        let (service, dir) = quick_service("service");
+        let (service, dir) = quick_service("service", 1);
         let (_stop, stopped) = std::sync::mpsc::channel::<()>();
         let join = spawn_off_retry_loop_until(Arc::downgrade(&service), stopped);
         drop(service);
         // Ends at its next wake-up (retry_seconds = 1), sender still alive.
         assert!(joins_within(join, Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_now_refuses_a_project_held_by_a_switch_while_its_row_is_still_listed() {
+        use crate::autosync::{AutoSettings, OptionsFactory, SyncHub, SyncNotice};
+        use std::sync::mpsc::channel;
+        let (service, dir) = quick_service("held", 60);
+        let project = dir.join("MyWorld");
+        // Starting the project blocks until released, so the worker stays
+        // busy: the hold below is not acknowledged yet and the row the
+        // handle seeded for the project is still listed.
+        let (entered_tx, entered) = channel::<()>();
+        let (release, release_rx) = channel::<()>();
+        let gate = std::sync::Mutex::new((entered_tx, release_rx));
+        let factory: OptionsFactory = Arc::new(move |_: &Path| {
+            if let Ok(gate) = gate.lock() {
+                let _ = gate.0.send(());
+                let _ = gate.1.recv();
+            }
+            Err(Error::message("not a project"))
+        });
+        let hub = SyncHub::new(
+            AutoSettings::default(),
+            factory,
+            Arc::new(|_: SyncNotice| {}),
+        );
+        let handle = hub.spawn(Duration::from_secs(3600));
+        handle.enable(vec![project.clone()]);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        *service.hub.lock().unwrap() = Some(handle);
+        let listed = |service: &AppService| {
+            service
+                .statuses()
+                .iter()
+                .any(|status| Path::new(&status.path) == project)
+        };
+        assert!(listed(&service));
+        assert!(service.sync_now(&project).is_ok());
+
+        let ack = service
+            .hub
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .hold(project.clone());
+        assert!(listed(&service));
+        let refused = service.sync_now(&project).unwrap_err().to_string();
+        assert!(refused.contains("オンになっていません"), "{refused}");
+
+        drop(release);
+        ack.recv_timeout(Duration::from_secs(10)).unwrap();
+        service.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 

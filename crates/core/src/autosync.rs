@@ -46,7 +46,7 @@ use crate::redact::redact;
 use crate::timefmt::now_rfc3339;
 use crate::unity::{
     classify, Freshness, ProcessView, UnityEvidence, UnityMonitor, UnityVerdict, CRASH_GRACE,
-    IDLE_TTL,
+    IDLE_TTL, WATCH_TTL,
 };
 
 const MISSING_TEXT: &str = "プロジェクトのフォルダが見つかりません（移動・削除された可能性があります）。同期を一時停止しました。一覧で新しい場所を指定するか、一覧から外してください。ファイルとサーバーのデータは消していません。";
@@ -326,7 +326,9 @@ impl ProjectSyncer {
     /// retry wait are skipped, nothing else. Unity detection, the engine
     /// lock and a pause still decide; a paused project only has its pause
     /// re-checked (read-only). While Unity is open the wake stays pending
-    /// and acts on the first tick after it closed.
+    /// and acts on the first tick after it closed; once the lockfile is
+    /// gone, the process list is read again every [`WATCH_TTL`] instead of
+    /// every [`IDLE_TTL`] until then.
     pub fn wake(&mut self) {
         self.woken = true;
         self.fresh_probe = true;
@@ -350,6 +352,11 @@ impl ProjectSyncer {
         };
         let freshness = if changed || fresh {
             Freshness::Fresh
+        } else if self.woken && !lockfile {
+            // A wake waits only for the process to exit (an editor plugin
+            // calls it while Unity is quitting): look as often as during a
+            // sync step, not every idle TTL. Not while the lockfile is there.
+            Freshness::Within(WATCH_TTL)
         } else {
             Freshness::Within(IDLE_TTL)
         };
@@ -992,6 +999,9 @@ impl ProjectWatcher {
 pub type OptionsFactory = Arc<dyn Fn(&Path) -> Result<EngineOptions> + Send + Sync>;
 pub type NoticeSink = Arc<dyn Fn(SyncNotice) + Send + Sync>;
 
+/// Most commands the worker applies between two ticks.
+const COMMAND_BATCH: usize = 64;
+
 enum Command {
     Enable(Vec<PathBuf>),
     Resolved(PathBuf),
@@ -1135,35 +1145,58 @@ impl SyncHub {
         let settled = resolving.clone();
         let held: Arc<Mutex<BTreeSet<PathBuf>>> = Arc::default();
         let join = std::thread::spawn(move || loop {
-            match rx.recv_timeout(poll) {
-                Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Ok(Command::Enable(paths)) => {
-                    self.enable(&paths, Instant::now());
-                    if let Ok(mut guard) = writer.lock() {
-                        *guard = self.statuses();
+            // Every command that queued up during the last tick is applied,
+            // in order, before the next tick: N wakes sent while a cycle ran
+            // give one woken cycle, not N back to back. Each command's own
+            // effect (and a hold's ack) is unchanged; a Stop still ends the
+            // loop before anything queued after it. At most
+            // `COMMAND_BATCH` per tick, so a sender that never stops cannot
+            // keep the ticks from running.
+            let mut taken = 0;
+            let mut next = match rx.recv_timeout(poll) {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            while let Some(command) = next.take() {
+                match command {
+                    Command::Stop => return,
+                    Command::Enable(paths) => {
+                        self.enable(&paths, Instant::now());
+                        if let Ok(mut guard) = writer.lock() {
+                            *guard = self.statuses();
+                        }
                     }
+                    Command::Resolved(path) => {
+                        self.resolved(&path, Instant::now());
+                        // Publish before the next tick (which may push for a
+                        // while), then stop overriding: the status says it now.
+                        if let Ok(mut guard) = writer.lock() {
+                            *guard = self.statuses();
+                        }
+                        if let Ok(mut set) = settled.lock() {
+                            set.remove(&path);
+                        }
+                    }
+                    Command::Hold(path, done) => {
+                        self.hold(&path);
+                        if let Ok(mut guard) = writer.lock() {
+                            *guard = self.statuses();
+                        }
+                        let _ = done.send(());
+                    }
+                    Command::Unhold(path) => self.unhold(&path),
+                    Command::Wake(path) => self.wake(&path),
                 }
-                Ok(Command::Resolved(path)) => {
-                    self.resolved(&path, Instant::now());
-                    // Publish before the next tick (which may push for a
-                    // while), then stop overriding: the status says it now.
-                    if let Ok(mut guard) = writer.lock() {
-                        *guard = self.statuses();
-                    }
-                    if let Ok(mut set) = settled.lock() {
-                        set.remove(&path);
-                    }
+                taken += 1;
+                if taken >= COMMAND_BATCH {
+                    break;
                 }
-                Ok(Command::Hold(path, done)) => {
-                    self.hold(&path);
-                    if let Ok(mut guard) = writer.lock() {
-                        *guard = self.statuses();
-                    }
-                    let _ = done.send(());
-                }
-                Ok(Command::Unhold(path)) => self.unhold(&path),
-                Ok(Command::Wake(path)) => self.wake(&path),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                next = match rx.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                };
             }
             self.run_once(Instant::now());
             if let Ok(mut guard) = writer.lock() {
@@ -1231,12 +1264,15 @@ impl HubHandle {
 
     /// Ask the worker to look at one started project now
     /// ([`ProjectSyncer::wake`]). Returns at once; the cycle runs on the
-    /// worker thread after its running tick. Unknown paths are ignored.
-    pub fn wake(&self, path: PathBuf) {
-        if self.held.lock().is_ok_and(|set| set.contains(&path)) {
-            return;
+    /// worker thread after its running tick. Unknown paths are ignored by
+    /// the worker. Returns `false`, and sends nothing, for a path held by a
+    /// switch ([`Self::hold`]): its row can still be listed until the worker
+    /// has stopped it, but it must not be woken.
+    pub fn wake(&self, path: PathBuf) -> bool {
+        if self.held.lock().map_or(true, |set| set.contains(&path)) {
+            return false;
         }
-        let _ = self.tx.send(Command::Wake(path));
+        self.tx.send(Command::Wake(path)).is_ok()
     }
 
     /// Ask the worker to stop the project's syncer after the running tick.

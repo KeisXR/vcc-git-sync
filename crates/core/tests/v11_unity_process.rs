@@ -489,6 +489,53 @@ fn i9_repeated_unity_open_ticks_do_not_keep_starting_listings() {
     assert!(r.detector.list_calls() <= 21, "{}", r.detector.list_calls());
 }
 
+#[test]
+fn i10_a_wake_sent_while_unity_quits_acts_soon_after_the_process_exits() {
+    let mut r = Rig::new(nobody());
+    let a = r.w.a.clone();
+    let mut s = r.syncer(&a, ID_A, "pc-a");
+    let now = r.wait(11);
+    assert_eq!(s.tick(now).ran, vec!["push"]);
+
+    // Unity is open and saved a file.
+    r.fake.set(editor(&a));
+    fs::create_dir_all(a.join("Temp")).unwrap();
+    fs::write(lockfile(&a), "").unwrap();
+    put(&a, "quit.txt", "q\n");
+    let now = r.wait(1);
+    s.mark_dirty(now);
+    assert!(s.tick(now).ran.is_empty());
+    assert_eq!(s.status().state, "unity-running");
+
+    // An editor plugin calls sync_now while Unity is quitting: the wake
+    // reads the list afresh and still sees Unity. While the lockfile is
+    // there, the pending wake does not list more often than idle polling.
+    s.wake();
+    let now = r.wait(1);
+    assert!(s.tick(now).ran.is_empty());
+    let calls = r.detector.list_calls();
+    for _ in 0..5 {
+        let now = r.wait(3);
+        assert!(s.tick(now).ran.is_empty());
+    }
+    assert_eq!(r.detector.list_calls(), calls);
+
+    // The lockfile goes first; the process takes a moment longer.
+    fs::remove_file(lockfile(&a)).unwrap();
+    let now = r.wait(1);
+    assert!(s.tick(now).ran.is_empty());
+    assert_eq!(s.status().unity_source, "process");
+    assert!(!bare_has(&r.w.bare, "refs/heads/main:Assets/quit.txt"));
+
+    // The process is gone. The wake acts within the watch TTL, not after
+    // the idle TTL (30 s) the cached "running" listing would last.
+    r.fake.set(nobody());
+    let now = r.wait(3);
+    let tick = s.tick(now);
+    assert_eq!(tick.ran, vec!["push"], "{tick:?}");
+    assert!(bare_has(&r.w.bare, "refs/heads/main:Assets/quit.txt"));
+}
+
 // ---- real processes -------------------------------------------------------
 
 fn real_monitor(project: &Path) -> UnityMonitor {

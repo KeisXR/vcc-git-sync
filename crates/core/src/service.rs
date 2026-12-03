@@ -379,16 +379,33 @@ impl AppService {
     /// (off, unknown, held by a switch, or the service is stopped); nothing
     /// is started then.
     pub fn sync_now(&self, project: &Path) -> Result<()> {
-        let slot = self.hub.lock().map_err(|_| Error::Busy)?;
-        let handle = slot.as_ref().ok_or_else(not_started)?;
-        let path = handle
-            .statuses()
+        // Match the path outside the hub lock: `same_path` touches the disk.
+        let started: Vec<PathBuf> = {
+            let slot = self.hub.lock().map_err(|_| Error::Busy)?;
+            let handle = slot.as_ref().ok_or_else(not_started)?;
+            handle
+                .statuses()
+                .into_iter()
+                .map(|status| PathBuf::from(status.path))
+                .collect()
+        };
+        let path = started
             .into_iter()
-            .map(|status| PathBuf::from(status.path))
             .find(|path| path == project || same_path(path, project).unwrap_or(false))
             .ok_or_else(not_started)?;
-        handle.wake(path);
-        Ok(())
+        // The hub may have been stopped, restarted or told to hold the
+        // project meanwhile: check again, without the disk this time.
+        let slot = self.hub.lock().map_err(|_| Error::Busy)?;
+        let handle = slot.as_ref().ok_or_else(not_started)?;
+        let listed = handle
+            .statuses()
+            .iter()
+            .any(|status| Path::new(&status.path) == path);
+        if listed && handle.wake(path) {
+            Ok(())
+        } else {
+            Err(not_started())
+        }
     }
 
     pub fn tray(&self, enabled_count: usize) -> TraySummary {
