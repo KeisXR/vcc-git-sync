@@ -618,7 +618,7 @@ fn enable_and_disable_keep_the_project_and_only_change_the_flag() {
 
     let turned_on = set_enabled(&opts, &project, true).unwrap();
     assert!(turned_on.changed, "{turned_on:?}");
-    assert!(turned_on.message.contains("常駐アプリが自動同期"));
+    assert!(turned_on.message.contains("自動で同期します"));
     let saved = fs::read_to_string(&opts.config_path).unwrap();
     assert!(
         saved.contains("https://example.invalid/vcc-git-sync"),
@@ -636,7 +636,7 @@ fn enable_and_disable_keep_the_project_and_only_change_the_flag() {
     assert!(turned_on.registry.tray.detail.contains("定期的に取得"));
     let listed = row(&turned_on.registry, &project);
     assert_eq!(listed.registration, "enabled");
-    assert_eq!(listed.list_label, "同期オン（常駐アプリで自動同期）");
+    assert_eq!(listed.list_label, "同期オン（自動同期）");
     assert!(!listed.switch_reason.contains("M3a"));
     assert!(listed.can_disable);
     assert!(!listed.can_remove);

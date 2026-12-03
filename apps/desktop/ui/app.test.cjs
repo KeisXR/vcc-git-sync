@@ -979,7 +979,7 @@ test('the token state shows ROOT_URL match, mismatch, and unknown clearly', asyn
 
 test('a project row caught busy at startup refreshes automatically once sync settles', async () => {
   const busyRow = {
-    name: 'avatar', path: '/p', source_label: 'ALCOM', list_label: '同期オン（常駐アプリで自動同期）',
+    name: 'avatar', path: '/p', source_label: 'ALCOM', list_label: '同期オン（自動同期）',
     enabled: true, switch_enabled: false, can_disable: false, can_relocate: false, can_remove: false,
     onboard: '', switch_reason: 'Unity が開いているか、Git の操作が途中です。切り替えません。',
   };

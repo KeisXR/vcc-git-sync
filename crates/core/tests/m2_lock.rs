@@ -442,7 +442,7 @@ fn release_failure_stays_pending_until_reconnect() {
     assert!(sent.pushed, "{sent:?}");
     assert_eq!(sent.phase, "release-pending", "{sent:?}");
     assert!(sent.release_pending, "{sent:?}");
-    assert!(has_message(&sent, "ロック解放は未完了"), "{sent:?}");
+    assert!(has_message(&sent, "ロックの解放は未完了"), "{sent:?}");
     assert!(bare_has(&world.bare, "refs/heads/main:sent.txt"));
     let held = remote_lock(&world.url).expect("delete did not land");
     assert_eq!(lock_owner(&world.bare), ID_A);
@@ -451,7 +451,7 @@ fn release_failure_stays_pending_until_reconnect() {
     let again = world.push_locked(&world.a, "pc-a", ID_A);
     assert_eq!(again.phase, "synced", "{again:?}");
     assert!(!again.release_pending, "{again:?}");
-    assert!(has_message(&again, "ロックを解放した"), "{again:?}");
+    assert!(has_message(&again, "ロックを解放しました"), "{again:?}");
     assert!(remote_lock(&world.url).is_none(), "still held {held}");
 }
 

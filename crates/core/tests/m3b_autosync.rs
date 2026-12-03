@@ -1182,3 +1182,229 @@ fn a_broken_packages_manifest_received_by_pull_is_told_as_received() {
     let again = b.tick(at(t0, 140));
     assert!(again.notices.is_empty(), "{again:?}");
 }
+
+#[test]
+fn a_wake_skips_the_quiet_time_and_the_pull_wait_but_not_unity() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0);
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+
+    // A save is waiting for its quiet time; a wake sends it now.
+    put(&w.a, "woken.txt", "a\n");
+    a.mark_dirty(at(t0, 20));
+    assert!(a.tick(at(t0, 21)).ran.is_empty());
+    assert_eq!(a.status().state, "waiting");
+    a.wake();
+    let sent = a.tick(at(t0, 22));
+    assert_eq!(sent.ran, vec!["push"], "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/woken.txt"));
+    // The wake is used up: the next tick is quiet again.
+    assert!(a.tick(at(t0, 23)).ran.is_empty());
+
+    // Nothing to send and the pull is not due for a minute; a wake pulls now.
+    b.wake();
+    let pulled = b.tick(at(t0, 24));
+    assert_eq!(pulled.ran, vec!["pull"], "{pulled:?}");
+    assert!(w.b.join("Assets").join("woken.txt").exists());
+
+    // A change the watcher never reported goes out with the woken cycle.
+    put(&w.b, "unseen.txt", "b\n");
+    b.wake();
+    let sent = b.tick(at(t0, 25));
+    assert_eq!(sent.ran, vec!["push"], "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/unseen.txt"));
+    a.wake();
+    assert_eq!(a.tick(at(t0, 26)).ran, vec!["pull"]);
+
+    // While Unity is open a wake does nothing; it acts on the first tick
+    // after Unity closed, without the quiet time that closing starts.
+    fs::create_dir_all(w.a.join("Temp")).unwrap();
+    fs::write(w.a.join("Temp").join("UnityLockfile"), "").unwrap();
+    put(&w.a, "from-unity.txt", "u\n");
+    a.mark_dirty(at(t0, 30));
+    let head = git_ok(&w.a, &["rev-parse", "HEAD"]);
+    a.wake();
+    let held = a.tick(at(t0, 31));
+    assert!(held.ran.is_empty(), "{held:?}");
+    assert_eq!(a.status().state, "unity-running");
+    assert!(a.tick(at(t0, 100)).ran.is_empty());
+    assert_eq!(git_ok(&w.a, &["rev-parse", "HEAD"]), head);
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/from-unity.txt"));
+    fs::remove_file(w.a.join("Temp").join("UnityLockfile")).unwrap();
+    let sent = a.tick(at(t0, 101));
+    assert_eq!(sent.ran, vec!["push"], "{sent:?}");
+    assert!(sent.notices.is_empty(), "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/from-unity.txt"));
+}
+
+#[test]
+fn a_wake_does_not_lift_a_conflict_pause_or_pass_a_foreign_lock() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0);
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+
+    // PC-A holds the lock: a woken PC-B tries again at once, but does not send.
+    let holder = Repo::open(&w.a).unwrap();
+    let handle = holder
+        .acquire_lock(&w.url, &LockIdentity::new(ID_A, "pc-a"))
+        .unwrap();
+    put(&w.b, "b.txt", "b\n");
+    b.mark_dirty(at(t0, 20));
+    let blocked = b.tick(at(t0, 31));
+    assert_eq!(kinds(&blocked), vec![NoticeKind::Lock], "{blocked:?}");
+    b.wake();
+    let again = b.tick(at(t0, 32));
+    assert!(again.ran.contains(&"push".to_string()), "{again:?}");
+    assert!(again.notices.is_empty(), "{again:?}");
+    assert_eq!(b.status().state, "locked");
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/b.txt"));
+    holder
+        .release_lock(&w.url, &LockIdentity::new(ID_A, "pc-a"), &handle.oid)
+        .unwrap();
+    b.wake();
+    let sent = b.tick(at(t0, 33));
+    assert!(sent.ran.contains(&"push".to_string()), "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/b.txt"));
+
+    // Both sides change the same file: B pauses on the conflict. A wake only
+    // re-reads the pause; nothing is sent and no second notice comes.
+    a.wake();
+    assert_eq!(a.tick(at(t0, 34)).ran, vec!["pull"]);
+    let note = |dir: &Path| dir.join("Assets").join("note.txt");
+    fs::write(note(&w.a), "from A\n").unwrap();
+    a.wake();
+    assert_eq!(a.tick(at(t0, 35)).ran, vec!["push"]);
+    fs::write(note(&w.b), "from B\n").unwrap();
+    b.wake();
+    let hit = b.tick(at(t0, 36));
+    assert_eq!(kinds(&hit), vec![NoticeKind::Conflict], "{hit:?}");
+    let remote_note = bare_show(&w.bare, "refs/heads/main:Assets/note.txt");
+    for secs in [37, 38] {
+        b.wake();
+        let tick = b.tick(at(t0, secs));
+        assert!(tick.ran.is_empty(), "{tick:?}");
+        assert!(tick.notices.is_empty(), "{tick:?}");
+        assert!(b.is_paused());
+        assert_eq!(b.status().state, "paused-conflict");
+    }
+    assert_eq!(
+        bare_show(&w.bare, "refs/heads/main:Assets/note.txt"),
+        remote_note
+    );
+    assert_eq!(fs::read_to_string(note(&w.b)).unwrap(), "from B\n");
+}
+
+#[test]
+fn every_notice_names_the_project_folder() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0);
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+    fs::write(w.a.join("Assets").join("note.txt"), "from A\n").unwrap();
+    a.mark_dirty(at(t0, 20));
+    assert_eq!(a.tick(at(t0, 31)).ran, vec!["push"]);
+    fs::write(w.b.join("Assets").join("note.txt"), "from B\n").unwrap();
+    b.mark_dirty(at(t0, 32));
+    let hit = b.tick(at(t0, 43));
+    assert_eq!(hit.notices.len(), 1, "{hit:?}");
+    assert_eq!(hit.notices[0].project, "pc-b");
+    assert_eq!(hit.notices[0].path, w.b.display().to_string());
+    assert_eq!(hit.notices[0].path, b.status().path);
+
+    // A project that cannot start: its path, as before in `project` too.
+    let seen: Arc<Mutex<Vec<SyncNotice>>> = Arc::default();
+    let sink = seen.clone();
+    let mut hub = SyncHub::new(
+        settings(),
+        Arc::new(|_: &Path| {
+            Err(vcc_git_sync::error::Error::message(
+                "origin が設定されていません",
+            ))
+        }),
+        Arc::new(move |notice| sink.lock().unwrap().push(notice)),
+    );
+    let gone = w.tmp.path.join("not-a-project");
+    hub.enable(std::slice::from_ref(&gone), t0);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].path, gone.display().to_string());
+    assert_eq!(seen[0].project, gone.display().to_string());
+    // The field is in the serialized notice next to the old ones.
+    let json = serde_json::to_value(&seen[0]).unwrap();
+    assert_eq!(json["path"], gone.display().to_string());
+    assert_eq!(json["project"], gone.display().to_string());
+}
+
+#[test]
+fn wakes_queued_during_a_cycle_give_one_cycle_not_one_each() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::mpsc::channel;
+    let w = World::new();
+    // Each tick of the syncer asks the probe once with "auto"; the engine's
+    // own checks use other step names. Armed, the probe blocks the worker
+    // in the middle of a tick until released.
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let gate = Arc::new(Mutex::new((entered_tx, release_rx)));
+    let probe: vcc_git_sync::engine::UnityProbe = {
+        let ticks = ticks.clone();
+        let armed = armed.clone();
+        Arc::new(move |step: &str| {
+            if step == "auto" {
+                ticks.fetch_add(1, Ordering::SeqCst);
+                if armed.swap(false, Ordering::SeqCst) {
+                    let gate = gate.lock().unwrap();
+                    let _ = gate.0.send(());
+                    let _ = gate.1.recv();
+                }
+            }
+            false
+        })
+    };
+    let tmp_path = w.tmp.path.clone();
+    let url = w.url.clone();
+    let factory: vcc_git_sync::autosync::OptionsFactory = Arc::new(move |_: &Path| {
+        Ok(EngineOptions::new(&url, ID_B, "pc-b")
+            .disk_margin_bytes(0)
+            .vrc_get(tmp_path.join("missing-vrc-get").display().to_string())
+            .unity_probe(probe.clone()))
+    });
+    let hub = SyncHub::new(settings(), factory, Arc::new(|_: SyncNotice| {}));
+    // No tick from the poll timeout during the test: only commands tick.
+    let handle = hub.spawn(Duration::from_secs(3600));
+    handle.enable(vec![w.b.clone()]);
+    wait_for("the first cycle", 60, || {
+        handle
+            .statuses()
+            .first()
+            .is_some_and(|s| s.state == "idle" && s.last_ok.is_some())
+    });
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+
+    // One wake starts a tick, which blocks; five more queue up meanwhile.
+    armed.store(true, Ordering::SeqCst);
+    assert!(handle.wake(w.b.clone()));
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    for _ in 0..5 {
+        assert!(handle.wake(w.b.clone()));
+    }
+    release.send(()).unwrap();
+    // The blocked tick runs its woken cycle, then the five queued wakes
+    // together give exactly one more.
+    wait_for("the queued wakes to be handled", 60, || {
+        ticks.load(Ordering::SeqCst) >= 3
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(ticks.load(Ordering::SeqCst), 3);
+    handle.stop();
+}

@@ -312,6 +312,16 @@ fn a_conflict_reaches_the_log_and_is_resolved_through_the_service() {
     let notices = service.notices();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0].notice.project, "pc-b");
+    // The notice carries the folder spelled like the status row, so a screen
+    // can find the row even when two projects share a folder name.
+    assert!(
+        service
+            .statuses()
+            .iter()
+            .any(|s| s.path == notices[0].notice.path),
+        "{notices:?}"
+    );
+    assert!(vcc_git_sync::pathsafe::same_path(Path::new(&notices[0].notice.path), &w.b).unwrap());
     assert!(
         service.tray(2).label.starts_with("要対応"),
         "{:?}",
@@ -523,12 +533,12 @@ fn the_tray_says_what_stopped_and_the_menu_line_follows_the_live_state() {
 
     // The menu's first line: the usual sentence while syncing, the live
     // state otherwise.
-    let usual = "常駐アプリが変更を自動で送り、定期的に取得します。";
+    let usual = "変更を自動で送り、定期的に取得します。";
     assert_eq!(tray_menu_line(&[status("idle")], usual), usual);
     assert_eq!(tray_menu_line(&[], usual), usual);
     let line = tray_menu_line(&[status("idle"), status("offline")], usual);
     assert!(line.starts_with("オフライン："), "{line}");
-    assert!(!line.contains("常駐アプリが変更を自動で送り"), "{line}");
+    assert!(!line.contains("変更を自動で送り"), "{line}");
     let line = tray_menu_line(&[status("paused-missing")], usual);
     assert!(line.starts_with("要対応 1 件："), "{line}");
 }
@@ -813,4 +823,86 @@ fn start_and_save_settings_never_drop_statuses_to_stopped() {
     );
     assert_eq!(service.statuses().len(), 2);
     service.stop();
+}
+
+#[test]
+fn sync_now_wakes_only_a_started_project_and_runs_on_the_worker() {
+    let w = World::new();
+    // Long waits, so only the wake can explain a prompt push or pull.
+    AutoSettings {
+        debounce_seconds: 600,
+        pull_interval_seconds: 600,
+        retry_seconds: 600,
+        ..AutoSettings::default()
+    }
+    .save(&w.config)
+    .unwrap();
+    let service = w.service();
+    let refused = service.sync_now(&w.a).unwrap_err().to_string();
+    assert!(refused.contains("オンになっていません"), "{refused}");
+    service.start().unwrap();
+    wait_for("both projects idle", 60, || both_idle(&service));
+    let state = |path: &Path| {
+        service
+            .statuses()
+            .into_iter()
+            .find(|s| Path::new(&s.path) == path)
+            .map(|s| s.state)
+            .unwrap_or_default()
+    };
+
+    // A save waits for its quiet time; sync_now sends it.
+    put(
+        &w.a, "now.txt", "now
+",
+    );
+    wait_for("PC-A to wait for the quiet time", 60, || {
+        state(&w.a) == "waiting"
+    });
+    service.sync_now(&w.a).unwrap();
+    wait_for("PC-A to push", 60, || {
+        bare_has(&w.bare, "refs/heads/main:Assets/now.txt")
+    });
+    // Nothing to send on PC-B and its pull is ten minutes away.
+    service.sync_now(&w.b).unwrap();
+    wait_for("PC-B to pull", 60, || {
+        w.b.join("Assets").join("now.txt").exists()
+    });
+
+    // Unity is open on PC-A: the wake does not send. Once Unity closed, a
+    // wake sends without the quiet time that closing starts.
+    fs::create_dir_all(w.a.join("Temp")).unwrap();
+    fs::write(w.a.join("Temp").join("UnityLockfile"), "").unwrap();
+    wait_for("PC-A to see Unity", 60, || state(&w.a) == "unity-running");
+    put(
+        &w.a,
+        "from-unity.txt",
+        "u
+",
+    );
+    service.sync_now(&w.a).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(state(&w.a), "unity-running");
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/from-unity.txt"));
+    fs::remove_file(w.a.join("Temp").join("UnityLockfile")).unwrap();
+    service.sync_now(&w.a).unwrap();
+    wait_for("PC-A to push after Unity closed", 60, || {
+        bare_has(&w.bare, "refs/heads/main:Assets/from-unity.txt")
+    });
+
+    // A folder that is not on, or a switched-off project: refused, nothing starts.
+    let other = service
+        .sync_now(&w.tmp.path.join("source"))
+        .unwrap_err()
+        .to_string();
+    assert!(other.contains("オンになっていません"), "{other}");
+    wait_for("PC-B to accept the switch", 30, || {
+        set_enabled(&w.registry(), &w.b, false).is_ok()
+    });
+    service.refresh().unwrap();
+    wait_for("PC-B to stop", 20, || service.statuses().len() == 1);
+    assert!(service.sync_now(&w.b).is_err());
+    assert_eq!(service.statuses().len(), 1);
+    service.stop();
+    assert!(service.sync_now(&w.a).is_err());
 }

@@ -55,3 +55,34 @@ fn the_windows_lister_works_after_the_gui_opt_in() {
     let found = SystemLister.list_unity();
     assert!(found.is_ok(), "{found:?}");
 }
+
+#[test]
+fn the_embedder_tool_dirs_switch_only_changes_the_child_path() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use vcc_git_sync::process;
+
+    let before = std::env::var_os("PATH");
+    process::use_standard_tool_dirs();
+    process::use_standard_tool_dirs();
+    let cmd = process::command("git");
+    let set: Vec<_> = cmd
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+        .collect();
+    // Same rule as the standalone app; empty outside macOS, so nothing is set.
+    let want = process::path_with_dirs(
+        before.as_deref(),
+        &process::standard_tool_dirs(),
+        Path::is_dir,
+    );
+    match want {
+        Some(path) => assert_eq!(set, vec![("PATH".into(), Some(path))]),
+        None => assert!(set.is_empty(), "{set:?}"),
+    }
+    if !cfg!(target_os = "macos") {
+        assert!(set.is_empty());
+    }
+    // The process environment is never written.
+    assert_eq!(std::env::var_os("PATH"), before);
+}
