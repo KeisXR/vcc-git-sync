@@ -3141,8 +3141,10 @@ fn auth_expired(stderr: &str) -> bool {
         || stderr.contains("Authentication failed for")
 }
 
+/// Looks in the `PATH` that git gets from `process::command`, so the
+/// embedder's [`crate::process::use_standard_tool_dirs`] counts here too.
 fn git_lfs_on_path() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
+    let Some(path) = crate::process::child_path() else {
         return false;
     };
     let names: &[&str] = if cfg!(windows) {

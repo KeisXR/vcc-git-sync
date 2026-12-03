@@ -10,11 +10,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-
-#[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
 static HIDE_CONSOLES: AtomicBool = AtomicBool::new(false);
@@ -23,6 +21,19 @@ static HIDE_CONSOLES: AtomicBool = AtomicBool::new(false);
 pub fn hide_child_consoles() {
     #[cfg(windows)]
     HIDE_CONSOLES.store(true, Ordering::Relaxed);
+}
+
+static STANDARD_TOOL_DIRS: AtomicBool = AtomicBool::new(false);
+
+/// For embedders that start the engine after other threads exist. From then
+/// on, every [`command`] sets `PATH` on the child to the parent's `PATH` plus
+/// the [`standard_tool_dirs`] that exist, without touching this process's
+/// environment. Git passes it on to `git-lfs`, the LFS hooks, and credential
+/// helpers. Safe from any thread, at any time, any number of times. Does
+/// nothing outside macOS. Children started some other way keep this
+/// process's `PATH` (DESIGN §22 追記（2026-12-03）).
+pub fn use_standard_tool_dirs() {
+    STANDARD_TOOL_DIRS.store(true, Ordering::Relaxed);
 }
 
 /// Folders where `git-lfs` and `vrc-get` are usually installed but that a
@@ -71,6 +82,8 @@ pub fn path_with_dirs(
 
 /// Called only by the resident GUI, first thing in `main`, while the process
 /// has one thread (`set_var` is not safe once others read the environment).
+/// A host that embeds the engine later calls [`use_standard_tool_dirs`]
+/// instead, which leaves the process environment alone.
 /// Appends [`standard_tool_dirs`] that exist to `PATH`, so Git's LFS filter,
 /// the LFS hooks, and `vrc-get` are found. Children inherit it. It does not
 /// run a login shell. Returns the new `PATH` when it changed. Does nothing
@@ -85,8 +98,56 @@ pub fn add_standard_tool_dirs() -> Option<OsString> {
     Some(path)
 }
 
+/// The `PATH` a child gets from [`command`]: `Some` when the switch is on and
+/// a folder is missing from `current`, else `None` (the child inherits ours).
+/// `dirs` is only called when the switch is on.
+fn tool_path(
+    enabled: bool,
+    current: Option<&OsStr>,
+    dirs: impl FnOnce() -> Vec<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<OsString> {
+    if !enabled {
+        return None;
+    }
+    let dirs = dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+    path_with_dirs(current, &dirs, exists)
+}
+
+/// The `PATH` used for children of [`command`]: this process's `PATH`, plus
+/// the standard folders after [`use_standard_tool_dirs`]. Read at each call,
+/// so a folder installed while the app runs is found by the next child.
+pub(crate) fn child_path() -> Option<OsString> {
+    let current = std::env::var_os("PATH");
+    tool_path(
+        STANDARD_TOOL_DIRS.load(Ordering::Relaxed),
+        current.as_deref(),
+        standard_tool_dirs,
+        Path::is_dir,
+    )
+    .or(current)
+}
+
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    let cmd = Command::new(program);
+    let path = tool_path(
+        STANDARD_TOOL_DIRS.load(Ordering::Relaxed),
+        std::env::var_os("PATH").as_deref(),
+        standard_tool_dirs,
+        Path::is_dir,
+    );
+    command_with_path(program, path)
+}
+
+/// [`command`] with the child's `PATH` already decided. On Unix, a program
+/// name without `/` is also looked up in that `PATH` (e.g. `vrc-get`).
+fn command_with_path(program: impl AsRef<OsStr>, path: Option<OsString>) -> Command {
+    let mut cmd = Command::new(program);
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
     #[cfg(windows)]
     let cmd = {
         use std::os::windows::process::CommandExt;
@@ -348,6 +409,73 @@ mod path_tests {
             assert_eq!(add_standard_tool_dirs(), None);
             assert_eq!(std::env::var_os("PATH"), before);
         }
+    }
+}
+
+#[cfg(test)]
+mod child_path_tests {
+    use super::*;
+
+    fn path_env(cmd: &Command) -> Option<Option<OsString>> {
+        cmd.get_envs()
+            .find(|(key, _)| *key == OsStr::new("PATH"))
+            .map(|(_, value)| value.map(OsStr::to_os_string))
+    }
+
+    #[cfg(unix)]
+    const BASE: [&str; 2] = ["/usr/bin", "/bin"];
+    #[cfg(windows)]
+    const BASE: [&str; 2] = [r"C:\Windows\system32", r"C:\Windows"];
+    #[cfg(unix)]
+    const TOOLS: &str = "/opt/homebrew/bin";
+    #[cfg(windows)]
+    const TOOLS: &str = r"C:\Homebrew\bin";
+
+    fn base() -> OsString {
+        std::env::join_paths(BASE).unwrap()
+    }
+
+    fn tools() -> Vec<PathBuf> {
+        vec![PathBuf::from(TOOLS)]
+    }
+
+    #[test]
+    fn switched_on_the_child_gets_the_extended_path() {
+        let path = tool_path(true, Some(&base()), tools, |_| true);
+        let mut want: Vec<PathBuf> = BASE.iter().map(PathBuf::from).collect();
+        want.push(PathBuf::from(TOOLS));
+        let cmd = command_with_path("git", path);
+        let got = path_env(&cmd).unwrap().unwrap();
+        assert_eq!(std::env::split_paths(&got).collect::<Vec<_>>(), want);
+        assert_eq!(cmd.get_envs().count(), 1);
+    }
+
+    #[test]
+    fn switched_off_or_nothing_to_add_the_child_inherits() {
+        let called = std::cell::Cell::new(false);
+        let off = tool_path(
+            false,
+            Some(&base()),
+            || {
+                called.set(true);
+                tools()
+            },
+            |_| true,
+        );
+        assert_eq!(off, None);
+        assert!(!called.get(), "the folders are not computed while off");
+        assert_eq!(tool_path(true, Some(&base()), Vec::new, |_| true), None);
+        assert_eq!(tool_path(true, Some(&base()), tools, |_| false), None);
+        assert_eq!(tool_path(true, None, tools, |_| true), None);
+        assert_eq!(path_env(&command_with_path("git", None)), None);
+    }
+
+    #[test]
+    fn the_library_default_sets_no_path() {
+        // No lib test calls `use_standard_tool_dirs`.
+        assert!(!STANDARD_TOOL_DIRS.load(Ordering::Relaxed));
+        assert_eq!(path_env(&command("git")), None);
+        assert_eq!(child_path(), std::env::var_os("PATH"));
     }
 }
 

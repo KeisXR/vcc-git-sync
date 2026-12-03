@@ -14,7 +14,7 @@
 
 段階: (1) 依存を足してビルドを通し、有効化のスイッチを置く → (2) タブと、アドレス＋合言葉での登録 → (3) タブの中のプロジェクト一覧・同期の開始・サーバーからの受け取り・状態 → (4) 競合の解決・復旧・過去に戻す → (5) 有効なときだけ裏で自動同期を続ける（トレイ・閉じたときの動き）。(5) までは「窓を開いているあいだだけ同期する」。
 
-組み込みで見つかった足りない口は、2026-12-03 に追加だけで足した（`SyncNotice::path`、止められる `spawn_off_retry_loop_until`、ワーカーを起こす `AppService::sync_now`、画面に返す文から「常駐アプリ」を外す。`docs/DESIGN.md` §22 の「追記（2026-12-03）組み込み先のための口」）。
+組み込みで見つかった足りない口は、2026-12-03 に追加だけで足した（`SyncNotice::path`、止められる `spawn_off_retry_loop_until`、ワーカーを起こす `AppService::sync_now`、画面に返す文から「常駐アプリ」を外す。macOS で子にだけ PATH を足す `process::use_standard_tool_dirs`。`docs/DESIGN.md` §22 の「追記（2026-12-03）組み込み先のための口」）。
 
 外したもの（使ってみてから決める）: 既存のプロジェクト画面に同期の状態を出すこと、「Unity で開く」を `AppService::launch_unity` に通すこと（§4 の 7）、単体アプリの退役と自動起動の登録の移行。
 
@@ -110,7 +110,7 @@ VRCLibMan の `src-tauri/Cargo.toml` に `vcc-git-sync = { git = "https://github
 ## 4. 推奨案で VRCLibMan 側に要る作業
 
 1. `src-tauri/Cargo.toml` に `vcc-git-sync` を足す。`rusqlite` 0.40 系・`tauri` 2.12 系は一致済み。
-2. 起動の最初（スレッドを作る前）に `vcc_git_sync::process::add_standard_tool_dirs()` と `vcc_git_sync::process::hide_child_consoles()` を呼ぶ（Finder や LaunchAgent から起動すると PATH に git-lfs が無い。Windows では git の子プロセスの黒い窓を出さない）。
+2. 起動の最初（スレッドを作る前）に `vcc_git_sync::process::add_standard_tool_dirs()` と `vcc_git_sync::process::hide_child_consoles()` を呼ぶ（Finder や LaunchAgent から起動すると PATH に git-lfs が無い。Windows では git の子プロセスの黒い窓を出さない）。（2026-12-03 追記: 組み込み先は同期を起動後に有効にするので、`add_standard_tool_dirs()`（プロセス全体の `set_var`）ではなく、有効にするときに `vcc_git_sync::process::use_standard_tool_dirs()` を呼ぶ。エンジンが起動する子にだけ PATH を足し、プロセスの環境は変えない）
 3. `setup` で `AppService::new(registry_options(None, None), current_exe)` を作り、通知のフック（`with_notice_hook`）を付けて `manage` し、`start()` を呼ぶ。同期オフの再試行（`spawn_off_retry_loop`）も今の `main.rs` と同じく始める。
 4. §5.1 のコマンドを VRCLibMan の `commands` に移す（重い処理は `spawn_blocking`）。VRCLibMan は `generate_handler!` と `core:default` の capability なので、こちらの `build.rs` の `AppManifest` と `allow-*` は持ち込まない。
 5. 画面を React で作る。いまの `apps/desktop/ui/app.js` は `window.__TAURI__` を使う素の JS なので、`@tauri-apps/api` の `invoke` と `listen`（イベント `sync-notice`・`registry-error` など）に書き換える。`app.test.cjs` の回帰テストも移す。
@@ -143,7 +143,7 @@ VRCLibMan の `src-tauri/Cargo.toml` に `vcc-git-sync = { git = "https://github
 | `project_switch_off` / `project_switch_on` | `AppService::switch_off`・`switch_on` |
 | `project_relocate` | `AppService::relocate_project`・`switch_off`・`switch_on`、`registry::set_enabled` |
 
-ほかに、起動時とトレイで `AppService::new`・`with_notice_hook`・`start`・`inner`・`tray`、`service::spawn_off_retry_loop`・`tray_menu_line`・`notice_title`、`registry::registry_options`・`tray_summary`、`autostart::BACKGROUND_FLAG`、`failure_text::without_detail`、`process::command`・`add_standard_tool_dirs`・`hide_child_consoles` を使う。返す型は `RegistryReport`・`MutationReport`・`ProjectStatus`・`SyncNotice`・`StoredNotice`・`ConflictView`・`EngineReport`・`OnboardReport`・`PlanView`・`RecoverView`・`ServerView`・`CloneOutcome`・`LaunchOutcome`・`SwitchOffReport`・`SwitchOnReport`・`TokenState`・`AutoSettings`。
+ほかに、起動時とトレイで `AppService::new`・`with_notice_hook`・`start`・`inner`・`tray`、`service::spawn_off_retry_loop`・`tray_menu_line`・`notice_title`、`registry::registry_options`・`tray_summary`、`autostart::BACKGROUND_FLAG`、`failure_text::without_detail`、`process::command`・`use_standard_tool_dirs`・`hide_child_consoles` を使う（単体アプリは `add_standard_tool_dirs`）。返す型は `RegistryReport`・`MutationReport`・`ProjectStatus`・`SyncNotice`・`StoredNotice`・`ConflictView`・`EngineReport`・`OnboardReport`・`PlanView`・`RecoverView`・`ServerView`・`CloneOutcome`・`LaunchOutcome`・`SwitchOffReport`・`SwitchOnReport`・`TokenState`・`AutoSettings`。
 
 先に整えるとよいこと:
 - 上の関数と型を「画面向けの API」として `service` にまとめ、それ以外を `pub(crate)` にできるか調べる（いまは `lib.rs` が 28 のモジュールをすべて `pub` にしている）。取り込む側が使ってよい面が分かり、`rev` を上げるときの破壊的変更が見える。
