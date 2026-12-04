@@ -1426,6 +1426,9 @@ pub struct LaunchOutcome {
     pub lock_heartbeat_at: Option<String>,
     /// That lock is stale-suspected: [`AppService::takeover_lock`] may take it.
     pub lock_stale: bool,
+    /// That lock's commit, set with `lock_owner`: the `observed_oid` to pass
+    /// to [`AppService::takeover_lock`]. Added 2026-12-04.
+    pub lock_oid: Option<String>,
 }
 
 /// The recovery screen of a project paused as `open-unsynced`. Read-only.
@@ -1474,6 +1477,11 @@ impl AppService {
             lock_owner: report.lock_owner.clone(),
             lock_heartbeat_at: report.lock_heartbeat_at.clone(),
             lock_stale: report.phase == "stale-suspected",
+            lock_oid: report
+                .lock_owner
+                .as_ref()
+                .filter(|_| !report.lock_oid.is_empty())
+                .map(|_| report.lock_oid.clone()),
             report,
         })
     }
@@ -1673,6 +1681,7 @@ pub fn launch_reason(report: &EngineReport) -> String {
         }
         "locked" => "ほかのPCが編集中（ロック）のため、最新にできませんでした。",
         "stale-suspected" => "ほかのPCのロックが古くなっている疑いがあります。自動では奪いません。そのPCを確認してください。",
+        "lock-lost" if report.lock_state == "lost" => "ロックがほかのPCに移った（または外された）ままのため、起動しませんでした。このPCの変更は送らずに残してあります。相手のPCの変更を確かめて「再開」を選んでから、もう一度押してください。",
         "lock-unknown" | "lock-lost" | "lock-ref-unsupported" => "ロックの状態を読めないため、最新か確かめられませんでした。",
         "lfs-incomplete" => "LFS のファイルの取得が終わっていません。",
         "resolve-failed" if report.resolve_state == PACKAGES_UNREADABLE => "Packages のファイル（manifest.json か vpm-manifest.json）を読めません。中身を直してから、もう一度押してください。",

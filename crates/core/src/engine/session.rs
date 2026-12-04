@@ -125,6 +125,7 @@ impl Engine {
             state.session_lock = false;
             if state.lock_state == "mine" && !state.lock_oid.is_empty() {
                 state.lock_temporary = true;
+                state.session_handoff = true;
             }
             write_json(&engine.state_path(), &state)?;
             Ok(true)
@@ -460,6 +461,7 @@ impl Engine {
         state.lock_temporary = false;
         state.release_pending = false;
         state.session_lock = true;
+        state.session_handoff = false;
         state.session_lock_lost = false;
         if state.phase == "lock-lost" {
             state.phase = "idle".to_string();

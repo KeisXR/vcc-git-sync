@@ -50,6 +50,15 @@ const UNITY_EARLY_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
 const RELEASE_PENDING_TEXT: &str =
     "ロックの解放は未完了です。サーバーにつながったときにやり直します。";
 
+/// The lock held for a Unity session was taken by another PC (or removed)
+/// before this PC's work went out.
+const SESSION_LOST_TEXT: &str =
+    "Unity を開いている間に、ロックがほかのPCに移りました（または外されました）。このPCの変更は送らずに残してあります。相手のPCの変更を確かめてから、再開を選んでください。";
+
+/// A launch refused while a lost session lock waits for the user.
+const LAUNCH_LOCK_LOST_TEXT: &str =
+    "前回 Unity を開いている間にロックを失ったままです。このPCの変更は送らずに残してあります。相手のPCの変更を確かめて「再開」を選んでから、起動してください。";
+
 pub use crate::git_ops::UnityProbe;
 
 mod automerge;
@@ -350,6 +359,12 @@ struct Persisted {
     /// the conflict branch not sent yet, the lock busy). Try again later.
     #[serde(default)]
     auto_merge_retry: bool,
+    /// Unity closed while the session lock was held, and the lock was handed
+    /// to the next push ([`Engine::end_session_lock`]). If that push finds
+    /// the lock taken, the session lock was lost (§6.3): recorded as
+    /// `session_lock_lost`, not retried like a temporary lock.
+    #[serde(default)]
+    session_handoff: bool,
 }
 
 impl Default for Persisted {
@@ -371,6 +386,7 @@ impl Default for Persisted {
             session_lock: false,
             session_lock_lost: false,
             auto_merge_retry: false,
+            session_handoff: false,
         }
     }
 }
@@ -764,6 +780,7 @@ impl Engine {
             state.lock_state = "free".to_string();
             state.lock_oid.clear();
             state.session_lock = false;
+            state.session_handoff = false;
         }
         write_json(&self.state_path(), &state)
     }
@@ -774,6 +791,20 @@ impl Engine {
     /// except a started, detached editor: the resident app keeps it for the
     /// session and releases it after Unity has closed and the last push.
     fn launch_inner(&self) -> Result<EngineReport> {
+        if self.load_persisted().session_lock_lost {
+            // The lock was taken while this PC worked on the project; what
+            // was saved here is not sent and nothing is pulled over it until
+            // the user has looked (§6.3).
+            let mut report = EngineReport::new("launch");
+            self.hydrate(&mut report);
+            report.phase = "lock-lost".to_string();
+            report.lock_state = "lost".to_string();
+            report.synced = false;
+            report.ready_to_launch = false;
+            report.messages.push(LAUNCH_LOCK_LOST_TEXT.to_string());
+            report.messages.push("unity: not started".to_string());
+            return Ok(report);
+        }
         let mut made_here = false;
         if self.options.engine_lock {
             let state = self.load_persisted();
@@ -1544,6 +1575,15 @@ impl Engine {
                 stamp_for_path()
             ),
         };
+        // The lock and LFS steps above talk to the server and take time.
+        // Unity may have opened meanwhile: nothing in the worktree has been
+        // written yet, so stop here (I-3).
+        if self.unity("merge") {
+            self.release_temporary_if_held(report);
+            return Err(Error::UnityOpen {
+                operation: report.operation.clone(),
+            });
+        }
         let oid = match self.repo.ff_to_tree_merge_commit(&tree, &message) {
             Ok(oid) => oid,
             Err(err) => {
@@ -1574,6 +1614,16 @@ impl Engine {
             }
         }
         report.steps.push("commit-tree".to_string());
+        if self.unity("after:merge") {
+            // `main` holds both sides, but Unity opened while the worktree
+            // was written: no LFS checkout, resolve or push follows (I-3).
+            self.disarm_conflict(report);
+            self.clear_conflict()?;
+            self.release_temporary_if_held(report);
+            let done = self.mark_open(report, "merge")?;
+            self.persist_from(&done, true, true)?;
+            return Ok(done);
+        }
         let has_lfs = self.repo.lfs_objects_present()?;
         if let Err(err) = self.repo.lfs_checkout_if(has_lfs) {
             self.disarm_conflict(report);
@@ -2173,10 +2223,26 @@ impl Engine {
     }
 
     fn stop_lost(&self, report: &mut EngineReport, message: &str) -> Result<()> {
+        // Read before `stop_lock` rewrites the session flags.
+        let prev = self.load_persisted();
+        let was_session = prev.session_lock || prev.session_handoff;
         self.repo.forget_remembered_lock()?;
         report.lock_temporary = false;
         report.release_pending = false;
-        self.stop_lock(report, "lock-lost", "lost", message)
+        if was_session {
+            report.messages.push(message.to_string());
+            self.stop_lock(report, "lock-lost", "lost", SESSION_LOST_TEXT)?;
+            // A session lock (held while Unity was open, or handed to the
+            // push after it closed) was taken: the work stays here, and
+            // nothing is sent until the user acts (§6.3).
+            let mut state = self.load_persisted();
+            state.session_lock = false;
+            state.session_handoff = false;
+            state.session_lock_lost = true;
+            write_json(&self.state_path(), &state)
+        } else {
+            self.stop_lock(report, "lock-lost", "lost", message)
+        }
     }
 
     fn stop_lock(
@@ -2990,12 +3056,13 @@ impl Engine {
         // The session and auto-merge flags are not in the report. They stay
         // as long as what they describe is still there.
         let prev = self.load_persisted();
+        let let_go = matches!(
+            report.lock_state.as_str(),
+            "free" | "lost" | "other" | "stale-suspected"
+        );
         let state = Persisted {
-            session_lock: prev.session_lock
-                && !matches!(
-                    report.lock_state.as_str(),
-                    "free" | "lost" | "other" | "stale-suspected"
-                ),
+            session_lock: prev.session_lock && !let_go,
+            session_handoff: prev.session_handoff && !let_go,
             session_lock_lost: prev.session_lock_lost,
             auto_merge_retry: prev.auto_merge_retry && report.conflict_branch.is_some(),
             phase: report.phase.clone(),

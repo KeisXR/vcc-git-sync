@@ -508,6 +508,7 @@ fn the_tray_text_follows_the_worst_state_and_claims_sync_only_when_every_project
         lock_owner: None,
         lock_heartbeat_at: None,
         lock_stale: false,
+        lock_oid: None,
         waiting_launch: false,
     };
     assert_eq!(tray_for(&[], 0).label, "停止中");
@@ -556,6 +557,7 @@ fn the_tray_says_what_stopped_and_the_menu_line_follows_the_live_state() {
         lock_owner: None,
         lock_heartbeat_at: None,
         lock_stale: false,
+        lock_oid: None,
         waiting_launch: false,
     };
     // One kind of stop: say which, and what to do. Not "競合など" for a
@@ -1177,6 +1179,7 @@ fn a_launch_names_the_other_pc_and_can_wait_for_it_through_the_service() {
     assert_eq!(blocked.lock_owner.as_deref(), Some("pc-a"));
     assert!(blocked.lock_heartbeat_at.is_some());
     assert!(!blocked.lock_stale);
+    assert_eq!(blocked.lock_oid.as_deref(), Some(held.oid.as_str()));
     assert!(
         blocked.reason.contains("pc-a が編集中"),
         "{}",
@@ -1204,6 +1207,10 @@ fn a_launch_names_the_other_pc_and_can_wait_for_it_through_the_service() {
         state_of(&service, &w.b).is_some_and(|s| {
             s.message == "pc-a の終了を待っています。終わり次第、自動で同期して Unity を開きます。"
         })
+    });
+    // The row carries the oid to take over, as the launch outcome did.
+    wait_for("the lock oid on the waiting row", 30, || {
+        state_of(&service, &w.b).and_then(|s| s.lock_oid) == Some(held.oid.clone())
     });
     assert_eq!(service.tray(2).label, "起動待ち");
     service.cancel_wait_launch(&w.b).unwrap();

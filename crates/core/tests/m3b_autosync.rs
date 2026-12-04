@@ -220,9 +220,19 @@ fn put(dir: &Path, name: &str, body: &str) {
     fs::write(&file, body).unwrap();
     fs::write(
         dir.join("Assets").join(format!("{name}.meta")),
-        format!("guid: {name}\n"),
+        format!("guid: {}\n", fake_guid(name)),
     )
     .unwrap();
+}
+
+/// A GUID made from `name` (32 hex digits, like Unity writes).
+fn fake_guid(name: &str) -> String {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for byte in name.bytes() {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    format!("{hash:032x}")
 }
 
 fn at(base: Instant, secs: u64) -> Instant {
@@ -2225,4 +2235,329 @@ fn waiting_for_a_launch_ends_on_cancel_or_when_unity_opens_here() {
         assert!(!b.tick(at(t0, secs)).ran.contains(&"launch".to_string()));
     }
     assert!(!w.tmp.path.join("launched.txt").exists());
+}
+
+// -- Review follow-ups (PR #9) ---------------------------------------------
+
+/// A probe that says "Unity is open" only at `step`, while `on` is set.
+fn opens_at(
+    step: &'static str,
+    on: Arc<std::sync::atomic::AtomicBool>,
+) -> vcc_git_sync::git_ops::UnityProbe {
+    Arc::new(move |asked: &str| asked == step && on.load(Ordering::SeqCst))
+}
+
+fn state_json(dir: &Path) -> serde_json::Value {
+    let text = fs::read_to_string(dir.join(".git/vcc-git-sync/state.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn unity_opening_right_before_the_auto_merge_checkout_leaves_the_worktree_alone() {
+    let w = World::new();
+    put(&w.a, "one.txt", "1\n");
+    assert_eq!(w.engine(&w.a, ID_A, "pc-a").push().unwrap().phase, "synced");
+    let a_tip = git_ok(&w.bare, &["rev-parse", "refs/heads/main"]);
+    put(&w.b, "two.txt", "2\n");
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let b = Engine::open(
+        &w.b,
+        w.options(ID_B, "pc-b")
+            .unity_probe(opens_at("merge", on.clone())),
+    )
+    .unwrap();
+    let report = b.push().unwrap();
+    assert_eq!(report.phase, "paused-conflict", "{report:?}");
+    assert!(!report.auto_merged, "{report:?}");
+    assert!(
+        report.messages.join("\n").contains("Unity が開いたため"),
+        "{report:?}"
+    );
+    // Nothing was written: HEAD is this PC's own commit, A's file is not here.
+    let head = git_ok(&w.b, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_ok(&w.b, &["rev-list", "--count", &format!("{a_tip}..{head}")]),
+        "1"
+    );
+    assert!(!w.b.join("Assets/one.txt").exists());
+    assert_eq!(git_ok(&w.bare, &["rev-parse", "refs/heads/main"]), a_tip);
+    assert!(
+        remote_lock(&w.url).is_none(),
+        "the temporary lock was let go"
+    );
+    assert!(b.auto_merge_waiting(), "tried again once Unity is closed");
+    assert_eq!(state_json(&w.b)["open_unsynced"], false);
+    // Unity closed: the retry merges.
+    on.store(false, Ordering::SeqCst);
+    let done = b.retry_auto_merge().unwrap().expect("merged");
+    assert_eq!(done.phase, "synced", "{done:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+}
+
+#[test]
+fn unity_opening_during_the_auto_merge_checkout_stops_before_lfs_resolve_and_push() {
+    let w = World::new();
+    put(&w.a, "one.txt", "1\n");
+    assert_eq!(w.engine(&w.a, ID_A, "pc-a").push().unwrap().phase, "synced");
+    let a_tip = git_ok(&w.bare, &["rev-parse", "refs/heads/main"]);
+    put(&w.b, "two.txt", "2\n");
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let b = Engine::open(
+        &w.b,
+        w.options(ID_B, "pc-b")
+            .unity_probe(opens_at("after:merge", on.clone())),
+    )
+    .unwrap();
+    let report = b.push().unwrap();
+    assert_eq!(report.phase, "open-unsynced", "{report:?}");
+    assert!(!report.pushed, "{report:?}");
+    assert!(
+        !report.steps.contains(&"git-push".to_string()),
+        "{report:?}"
+    );
+    assert_eq!(
+        git_ok(&w.bare, &["rev-parse", "refs/heads/main"]),
+        a_tip,
+        "nothing sent"
+    );
+    assert!(
+        remote_lock(&w.url).is_none(),
+        "the temporary lock was let go"
+    );
+    let state = state_json(&w.b);
+    assert_eq!(state["open_unsynced"], true, "{state}");
+    assert_eq!(state["conflict_branch"], serde_json::Value::Null, "{state}");
+    // Both sides are in `main` here; the next push stops at the pause.
+    assert_eq!(b.push().unwrap().phase, "open-unsynced");
+    on.store(false, Ordering::SeqCst);
+    let retried = b
+        .recover(vcc_git_sync::engine::RecoverChoice::Retry, true)
+        .unwrap();
+    assert_ne!(retried.phase, "open-unsynced", "{retried:?}");
+    let sent = b.push().unwrap();
+    assert_eq!(sent.phase, "synced", "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+}
+
+/// B holds a session lock; A takes it over as stale and keeps it.
+fn steal_from_b(w: &World) -> Engine {
+    let held = remote_lock(&w.url).expect("B's lock");
+    let eager = Engine::open(&w.a, w.options(ID_A, "pc-a").stale_after_ms(-1)).unwrap();
+    assert_eq!(eager.takeover_stale_lock(&held).unwrap().state, "mine");
+    eager
+}
+
+#[test]
+fn a_launch_is_refused_while_a_lost_session_lock_waits_for_the_user() {
+    let w = World::new();
+    let stub = unity_stub(&w.tmp.path);
+    let b = w.engine(&w.b, ID_B, "pc-b");
+    assert_eq!(b.acquire_session_lock().unwrap().state, "mine");
+    let eager = steal_from_b(&w);
+    assert_eq!(b.heartbeat_session_lock().unwrap().state, "lost");
+    assert!(b.session_lock_lost());
+    eager.release_session_lock().unwrap();
+    let launcher = Engine::open(
+        &w.b,
+        w.options(ID_B, "pc-b").unity_exe(&stub).detach_unity(true),
+    )
+    .unwrap();
+    let refused = launcher.launch().unwrap();
+    assert!(!refused.ready_to_launch, "{refused:?}");
+    assert_eq!(refused.phase, "lock-lost", "{refused:?}");
+    assert!(
+        refused.messages.join("\n").contains("ロックを失ったまま"),
+        "{refused:?}"
+    );
+    assert!(!w.tmp.path.join("launched.txt").exists());
+    assert!(remote_lock(&w.url).is_none(), "no lock taken");
+    assert!(b.session_lock_lost(), "still waits for the user");
+    let reason = vcc_git_sync::service::launch_reason(&refused);
+    assert!(reason.contains("再開"), "{reason}");
+    // The user acknowledged: the launch runs.
+    b.clear_session_lock_lost().unwrap();
+    let started = launcher.launch().unwrap();
+    assert!(started.ready_to_launch, "{started:?}");
+    assert!(w.tmp.path.join("launched.txt").exists());
+}
+
+#[test]
+fn a_session_lock_taken_before_the_next_heartbeat_is_found_by_the_push_after_close() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    open_unity(&w.b);
+    b.tick(at(t0, 12));
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-b"));
+    // A takes it before B's next heartbeat (due at 42 s).
+    let eager = steal_from_b(&w);
+    put(&w.b, "in-unity.txt", "u\n");
+    close_unity(&w.b);
+    b.tick(at(t0, 15));
+    let pushed = b.tick(at(t0, 26));
+    assert_eq!(pushed.ran, vec!["push"], "{pushed:?}");
+    assert_eq!(kinds(&pushed), vec![NoticeKind::Lock], "{pushed:?}");
+    assert_eq!(pushed.notices[0].key, "lock-lost");
+    let engine = w.engine(&w.b, ID_B, "pc-b");
+    assert!(
+        engine.session_lock_lost(),
+        "recorded as a lost session lock"
+    );
+    assert!(!engine.session_lock_held());
+    assert_eq!(b.status().state, "locked");
+    assert_eq!(b.status().phase, "lock-lost");
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/in-unity.txt"));
+    assert_eq!(git_ok(&w.b, &["status", "--porcelain=v1"]), "", "kept here");
+    // Not retried on its own, even after A lets go.
+    eager.release_session_lock().unwrap();
+    for secs in [60, 120, 300] {
+        assert!(b.tick(at(t0, secs)).ran.is_empty());
+    }
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/in-unity.txt"));
+    // The user acknowledges; B sends.
+    engine.clear_session_lock_lost().unwrap();
+    b.resolved(at(t0, 310));
+    let sent = b.tick(at(t0, 311));
+    assert!(sent.ran.contains(&"push".to_string()), "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/in-unity.txt"));
+}
+
+#[test]
+fn the_session_lock_is_asked_for_again_while_unity_stays_open_after_offline() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    let away = w.tmp.path.join("remote-away.git");
+    fs::rename(&w.bare, &away).unwrap();
+    open_unity(&w.b);
+    b.tick(at(t0, 12));
+    assert_eq!(b.status().phase, "lock-unknown");
+    fs::rename(&away, &w.bare).unwrap();
+    // Not before the retry wait (30 s).
+    b.tick(at(t0, 20));
+    assert!(remote_lock(&w.url).is_none());
+    assert_eq!(b.status().phase, "lock-unknown");
+    b.tick(at(t0, 43));
+    assert_eq!(
+        lock_host(&w.bare).as_deref(),
+        Some("pc-b"),
+        "{:?}",
+        b.status()
+    );
+    assert!(w.engine(&w.b, ID_B, "pc-b").session_lock_held());
+    // Held like any session lock: let go when Unity closes with nothing to send.
+    close_unity(&w.b);
+    b.tick(at(t0, 50));
+    assert!(remote_lock(&w.url).is_none());
+}
+
+#[test]
+fn a_backup_that_could_not_be_sent_yet_is_not_told_as_a_conflict_before_the_retry() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let hook = w.bare.join("hooks").join("pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n    refs/heads/vcc-git-sync/conflict/*) echo refused >&2; exit 1;;\n  esac\ndone\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0);
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+    put(&w.a, "one.txt", "1\n");
+    a.mark_dirty(at(t0, 12));
+    assert_eq!(a.tick(at(t0, 23)).ran, vec!["push"]);
+    put(&w.b, "two.txt", "2\n");
+    b.mark_dirty(at(t0, 24));
+    let held = b.tick(at(t0, 35));
+    assert_eq!(b.status().state, "paused-conflict");
+    assert!(held.notices.is_empty(), "not yet a conflict: {held:?}");
+    // The server takes the backup again: merged, still without a notice.
+    fs::remove_file(&hook).unwrap();
+    let merged = b.tick(at(t0, 100));
+    assert!(merged.ran.contains(&"auto-merge".to_string()), "{merged:?}");
+    assert!(merged.notices.is_empty(), "{merged:?}");
+    assert_eq!(b.status().state, "idle", "{:?}", b.status());
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+}
+
+#[test]
+fn a_wait_for_launch_ends_and_shows_the_pause_when_the_project_pauses() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let stub = unity_stub(&w.tmp.path);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    // A holds the lock and changed the same file B changes: B pauses.
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    fs::write(w.a.join("Assets/note.txt"), "A\n").unwrap();
+    assert!(a.push().unwrap().pushed);
+    fs::write(w.b.join("Assets/note.txt"), "B, longer\n").unwrap();
+    b.mark_dirty(at(t0, 12));
+    assert!(b.start_wait_launch(stub.clone(), None, at(t0, 25)));
+    let first = b.tick(at(t0, 25));
+    assert!(first.ran.contains(&"push".to_string()), "{first:?}");
+    assert!(b.is_paused());
+    b.tick(at(t0, 31));
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    assert_eq!(b.status().state, "paused-conflict", "{:?}", b.status());
+    // A new wait on a paused project is refused and the row keeps the pause.
+    assert!(!b.start_wait_launch(stub, None, at(t0, 40)));
+    assert!(!b.waiting_launch());
+    assert_eq!(b.status().state, "paused-conflict");
+    assert!(!w.tmp.path.join("launched.txt").exists());
+}
+
+#[test]
+fn a_lock_lost_during_an_auto_merge_stays_recorded_as_lost() {
+    let w = World::new();
+    let b = w.engine(&w.b, ID_B, "pc-b");
+    assert_eq!(b.acquire_session_lock().unwrap().state, "mine");
+    let eager = steal_from_b(&w);
+    put(&w.a, "one.txt", "1\n");
+    assert!(eager.push().unwrap().pushed);
+    put(&w.b, "two.txt", "2\n");
+    let report = b.push().unwrap();
+    assert_eq!(report.phase, "paused-conflict", "{report:?}");
+    assert!(!report.auto_merged);
+    let state = state_json(&w.b);
+    assert_eq!(state["lock_state"], "lost", "{state}");
+    assert_eq!(state["session_lock"], false, "{state}");
+    assert_eq!(state["session_lock_lost"], true, "{state}");
+    // Not retried behind the user's back, and the conflict is not "waiting".
+    assert!(!b.auto_merge_waiting());
+    assert!(b.retry_auto_merge().unwrap().is_none());
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+}
+
+#[test]
+fn the_row_carries_the_other_pcs_lock_oid_and_drops_it_when_free() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    let held = a.acquire_session_lock().unwrap();
+    open_unity(&w.b);
+    b.tick(at(t0, 12));
+    assert_eq!(b.status().lock_owner.as_deref(), Some("pc-a"));
+    assert_eq!(b.status().lock_oid.as_deref(), Some(held.oid.as_str()));
+    close_unity(&w.b);
+    a.release_session_lock().unwrap();
+    b.tick(at(t0, 20));
+    b.tick(at(t0, 60));
+    assert!(b.status().lock_owner.is_none(), "{:?}", b.status());
+    assert!(b.status().lock_oid.is_none(), "{:?}", b.status());
 }

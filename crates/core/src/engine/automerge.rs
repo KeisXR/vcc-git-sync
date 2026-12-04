@@ -18,12 +18,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use super::{
     host_from_subject, manifest_hashes, offline_text, parse_name_status, write_json, Engine,
     EngineReport, MergeKind,
 };
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::git_ops::{IndexEdit, TreeEntry};
 
 /// Paths listed in a refusal before "ほか N 件".
@@ -72,7 +73,8 @@ pub(super) struct AutoPlan {
     pub edits: Vec<IndexEdit>,
     pub changed: u32,
     pub deleted: u32,
-    /// `.meta` files each side added, with their blob, for the GUID rule.
+    /// `.meta` files each side added or changed, with their blob, for the
+    /// GUID rule.
     pub local_meta: Vec<(String, String)>,
     pub remote_meta: Vec<(String, String)>,
 }
@@ -95,6 +97,18 @@ impl Engine {
     /// Sync is not paused by any of this.
     pub fn peer_conflicts(&self) -> Result<PeerConflictScan> {
         self.with_lock(|engine| engine.peer_conflicts_inner())
+    }
+
+    /// A paused conflict waits for an auto-merge that was put off for a
+    /// passing reason ([`Self::retry_auto_merge`] may still take both
+    /// sides by itself). `false` while a lost session lock or an
+    /// interrupted sync waits for the user. Reads `state.json` only.
+    pub fn auto_merge_waiting(&self) -> bool {
+        let state = self.load_persisted();
+        state.auto_merge_retry
+            && state.conflict_branch.is_some()
+            && !state.session_lock_lost
+            && !state.open_unsynced
     }
 
     /// Called right after the conflict branch was saved. `Some` when the
@@ -175,7 +189,9 @@ impl Engine {
             Ok(stopped) => {
                 self.release_temporary_if_held(&mut trial);
                 let why = stopped.messages.last().cloned().unwrap_or_default();
-                // Back to the conflict exactly as it was saved.
+                // Back to the conflict as it was saved, with the lock as
+                // the attempt left it (lost, another PC's, released).
+                take_lock_fields(report, &trial);
                 self.persist_from(report, false, false)?;
                 self.defer_auto_merge(
                     report,
@@ -184,8 +200,19 @@ impl Engine {
                     ),
                 )
             }
+            Err(Error::UnityOpen { .. }) if !moved => {
+                // Unity opened before the worktree was written (I-3).
+                self.release_temporary_if_held(&mut trial);
+                take_lock_fields(report, &trial);
+                self.persist_from(report, false, false)?;
+                self.defer_auto_merge(
+                    report,
+                    "Unity が開いたため、自動ではまとめていません。Unity を閉じたら、もう一度試します。",
+                )
+            }
             Err(err) if !moved => {
                 self.release_temporary_if_held(&mut trial);
+                take_lock_fields(report, &trial);
                 self.persist_from(report, false, false)?;
                 self.defer_auto_merge(
                     report,
@@ -225,7 +252,12 @@ impl Engine {
 
     fn retry_auto_merge_inner(&self) -> Result<Option<EngineReport>> {
         let state = self.load_persisted();
-        if !state.auto_merge_retry || state.conflict_branch.is_none() || state.open_unsynced {
+        if !state.auto_merge_retry
+            || state.conflict_branch.is_none()
+            || state.open_unsynced
+            || state.session_lock_lost
+        {
+            // A lost session lock waits for the user before anything is sent.
             return Ok(None);
         }
         if !self.options.auto_merge
@@ -307,35 +339,20 @@ impl Engine {
             Ok(plan) => plan,
             Err(reason) => return Ok(Err(reason)),
         };
-        if !plan.local_meta.is_empty() && !plan.remote_meta.is_empty() {
-            let mut oids: Vec<String> = plan
-                .local_meta
-                .iter()
-                .chain(&plan.remote_meta)
-                .map(|(_, oid)| oid.clone())
-                .collect();
-            oids.sort();
-            oids.dedup();
-            let blobs = self.repo.blob_contents(&oids)?;
-            let guids = |list: &[(String, String)]| -> BTreeMap<String, String> {
-                list.iter()
-                    .filter_map(|(path, oid)| {
-                        blobs
-                            .get(oid)
-                            .and_then(|bytes| meta_guid(bytes))
-                            .map(|guid| (guid, path.clone()))
-                    })
-                    .collect()
-            };
-            let mine = guids(&plan.local_meta);
-            let other = guids(&plan.remote_meta);
-            for (guid, path) in &mine {
-                if let Some(theirs) = other.get(guid) {
-                    return Ok(Err(format!(
-                        "両方の PC が同じ GUID の .meta を追加しています（{path} と {theirs}）"
-                    )));
-                }
-            }
+        if plan.local_meta.is_empty() && plan.remote_meta.is_empty() {
+            return Ok(Ok(plan));
+        }
+        let mut oids: Vec<String> = plan
+            .local_meta
+            .iter()
+            .chain(&plan.remote_meta)
+            .map(|(_, oid)| oid.clone())
+            .collect();
+        oids.sort();
+        oids.dedup();
+        let blobs = self.repo.blob_contents(&oids)?;
+        if let Err(reason) = check_guids(&plan.local_meta, &plan.remote_meta, &blobs) {
+            return Ok(Err(reason));
         }
         Ok(Ok(plan))
     }
@@ -464,17 +481,72 @@ fn own_conflict_prefix(install_id: &str) -> String {
     format!("vcc-git-sync/conflict/{prefix}/")
 }
 
-/// The `guid:` of a Unity `.meta`, lowercased, or `None`.
+/// The lock as an attempt left it, copied over the report of the saved
+/// conflict, so `state.json` does not get the lock from before the attempt.
+fn take_lock_fields(report: &mut EngineReport, after: &EngineReport) {
+    report.lock_state = after.lock_state.clone();
+    report.lock_oid = after.lock_oid.clone();
+    report.lock_owner = after.lock_owner.clone();
+    report.lock_heartbeat_at = after.lock_heartbeat_at.clone();
+    report.lock_temporary = after.lock_temporary;
+    report.release_pending = after.release_pending;
+    report.release_oid = after.release_oid.clone();
+}
+
+/// The `guid:` of a Unity `.meta` (32 hex digits), lowercased, or `None`
+/// when the line is missing, quoted, or not a GUID.
 fn meta_guid(bytes: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(bytes);
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines() {
-        if let Some(rest) = line.trim_start().strip_prefix("guid:") {
+        if let Some(rest) = line.strip_prefix("guid:") {
             let guid = rest.trim();
-            return (!guid.is_empty() && guid.chars().all(|c| c.is_ascii_hexdigit()))
+            return (guid.len() == 32 && guid.chars().all(|c| c.is_ascii_hexdigit()))
                 .then(|| guid.to_ascii_lowercase());
         }
     }
     None
+}
+
+/// The GUID rule: every `.meta` a side added or changed has a readable
+/// GUID, and no GUID is new on both sides. A `.meta` whose GUID cannot be
+/// read refuses the merge (Unity could not tell the assets apart).
+fn check_guids(
+    local: &[(String, String)],
+    remote: &[(String, String)],
+    blobs: &HashMap<String, Vec<u8>>,
+) -> std::result::Result<(), String> {
+    let guids =
+        |list: &[(String, String)]| -> std::result::Result<BTreeMap<String, String>, String> {
+            let mut out = BTreeMap::new();
+            for (path, oid) in list {
+                let guid = blobs
+                    .get(oid)
+                    .and_then(|bytes| meta_guid(bytes))
+                    .ok_or_else(|| format!(".meta の GUID を読めません（{path}）"))?;
+                out.insert(guid, path.clone());
+            }
+            Ok(out)
+        };
+    let mine = guids(local)?;
+    let other = guids(remote)?;
+    for (guid, path) in &mine {
+        if let Some(theirs) = other.get(guid) {
+            return Err(format!(
+                "両方の PC が同じ GUID の .meta を追加しています（{path} と {theirs}）"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The name as Windows and macOS compare it: Unicode NFC, then lowercase.
+fn fold_name(name: &str) -> String {
+    name.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfc()
+        .collect()
 }
 
 fn listed(paths: &[&str]) -> String {
@@ -607,13 +679,14 @@ pub(super) fn check_disjoint(
             listed(&clash)
         ));
     }
-    // 4. Names that differ only in upper and lower case (one on Windows and macOS).
+    // 4. Names that differ only in upper and lower case, or in Unicode
+    //    normalization (one name on Windows and macOS).
     let mut folded: HashMap<String, &str> = HashMap::new();
     for name in merged.iter().copied().chain(merged_dirs.iter().copied()) {
-        if let Some(previous) = folded.insert(name.to_ascii_lowercase(), name) {
+        if let Some(previous) = folded.insert(fold_name(name), name) {
             if previous != name {
                 return Err(format!(
-                    "大文字と小文字だけが違う名前がぶつかります（{previous} と {name}）"
+                    "大文字と小文字（または Unicode の正規化）だけが違う名前がぶつかります（{previous} と {name}）"
                 ));
             }
         }
@@ -639,7 +712,7 @@ pub(super) fn check_disjoint(
     let added_meta = |changes: &BTreeMap<String, String>, tree: &BTreeMap<String, TreeEntry>| {
         changes
             .iter()
-            .filter(|(path, code)| code.as_str() == "A" && path.ends_with(".meta"))
+            .filter(|(path, code)| matches!(code.as_str(), "A" | "M") && path.ends_with(".meta"))
             .filter_map(|(path, _)| {
                 tree.get(path)
                     .map(|entry| (path.clone(), entry.oid.clone()))
@@ -793,5 +866,83 @@ mod tests {
             own_conflict_prefix("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
             "vcc-git-sync/conflict/bbbbbbbb/"
         );
+        // Quoted, short, or missing GUIDs are not GUIDs.
+        assert_eq!(
+            meta_guid(b"guid: \"0123456789abcdef0123456789abcdef\"\n"),
+            None
+        );
+        assert_eq!(meta_guid(b"guid: 0123456789abcdef\n"), None);
+        assert_eq!(meta_guid(b"guid:\n"), None);
+        assert_eq!(
+            meta_guid(b"\xef\xbb\xbfguid: 0123456789abcdef0123456789abcdef\r\n").as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn names_that_fold_together_on_windows_or_macos_are_refused() {
+        for (one, other) in [
+            // Full-width Latin: only the case differs.
+            ("Assets/\u{ff21}.txt", "Assets/\u{ff41}.txt"),
+            // NFC and NFD spellings of the same name.
+            ("Assets/\u{30ac}.txt", "Assets/\u{30ab}\u{3099}.txt"),
+            // Non-ASCII case (Greek, and a Cyrillic folder).
+            ("Assets/\u{0394}.txt", "Assets/\u{03b4}.txt"),
+            ("Assets/\u{0416}/x.txt", "Assets/\u{0436}/y.txt"),
+        ] {
+            let local = changes(&[("A", one)]);
+            let remote = changes(&[("A", other)]);
+            let ours = with(base(), &[one], &[]);
+            let theirs = with(base(), &[other], &[]);
+            let err = check_disjoint(&local, &remote, &base(), &ours, &theirs)
+                .expect_err(&format!("{one} / {other}"));
+            assert!(err.contains("大文字と小文字"), "{err}");
+        }
+    }
+
+    #[test]
+    fn every_added_or_changed_meta_needs_a_readable_guid_and_no_guid_is_new_twice() {
+        let good = |n: u8| {
+            format!(
+                "fileFormatVersion: 2\nguid: {}\n",
+                format!("{n:x}").repeat(32)
+            )
+        };
+        let blobs: HashMap<String, Vec<u8>> = [
+            ("o1", good(1)),
+            ("o2", good(2)),
+            ("dup", good(1)),
+            (
+                "quoted",
+                "guid: \"11111111111111111111111111111111\"\n".to_string(),
+            ),
+            ("none", "fileFormatVersion: 2\n".to_string()),
+        ]
+        .into_iter()
+        .map(|(oid, text)| (oid.to_string(), text.into_bytes()))
+        .collect();
+        let pair = |path: &str, oid: &str| (path.to_string(), oid.to_string());
+        assert!(check_guids(&[pair("a.meta", "o1")], &[pair("b.meta", "o2")], &blobs).is_ok());
+        assert!(check_guids(&[], &[pair("b.meta", "o2")], &blobs).is_ok());
+        let err =
+            check_guids(&[pair("a.meta", "o1")], &[pair("b.meta", "dup")], &blobs).unwrap_err();
+        assert!(err.contains("同じ GUID"), "{err}");
+        for bad in ["quoted", "none", "missing-blob"] {
+            let err = check_guids(&[], &[pair("b.meta", bad)], &blobs).unwrap_err();
+            assert!(err.contains("GUID を読めません"), "{bad}: {err}");
+            let err = check_guids(&[pair("a.meta", bad)], &[], &blobs).unwrap_err();
+            assert!(err.contains("GUID を読めません"), "{bad}: {err}");
+        }
+        // Changed `.meta` files are checked as well as added ones.
+        let local = changes(&[("M", "Assets/a.txt.meta")]);
+        let remote = changes(&[("A", "Assets/r.txt"), ("A", "Assets/r.txt.meta")]);
+        let ours = with(base(), &["Assets/a.txt.meta"], &[]);
+        let theirs = with(base(), &["Assets/r.txt", "Assets/r.txt.meta"], &[]);
+        let plan = check_disjoint(&local, &remote, &base(), &ours, &theirs).unwrap();
+        assert_eq!(
+            plan.local_meta,
+            vec![pair("Assets/a.txt.meta", &"b".repeat(40))]
+        );
+        assert_eq!(plan.remote_meta.len(), 1);
     }
 }
