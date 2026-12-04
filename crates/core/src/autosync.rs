@@ -1723,6 +1723,31 @@ fn ignored(root: &Path, path: &Path) -> bool {
     }
 }
 
+/// The roots an event path may start with: the registered root and, outside
+/// Windows, its real path. FSEvents on macOS reports real paths
+/// (`/private/var/...` for a project registered as `/var/...`), so events under
+/// a project registered through a symlink were all dropped and the change
+/// waited for the periodic pull. Windows reports paths under the folder it
+/// watches (and its canonical form would carry the `\\?\` prefix), so it keeps
+/// the registered root only.
+fn event_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![root.to_path_buf()];
+    if !cfg!(windows) {
+        if let Ok(real) = fs::canonicalize(root) {
+            if real != root {
+                roots.push(real);
+            }
+        }
+    }
+    roots
+}
+
+/// [`ignored`] against every form of the root: kept only when one of them
+/// contains the path outside the ignored folders.
+fn ignored_under(roots: &[PathBuf], path: &Path) -> bool {
+    roots.iter().all(|root| ignored(root, path))
+}
+
 /// Watches one project. The tree under `Library` and friends is not watched
 /// at all, so a large Unity project does not exhaust inotify watches.
 ///
@@ -1742,6 +1767,7 @@ impl ProjectWatcher {
     pub fn start(root: &Path, dirty: Sender<PathBuf>) -> Result<Self> {
         let owned = root.to_path_buf();
         let handler_root = owned.clone();
+        let roots = event_roots(&owned);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else {
                 return;
@@ -1749,7 +1775,7 @@ impl ProjectWatcher {
             if matches!(event.kind, notify::EventKind::Access(_)) {
                 return;
             }
-            if event.paths.iter().any(|path| !ignored(&handler_root, path)) {
+            if event.paths.iter().any(|path| !ignored_under(&roots, path)) {
                 let _ = dirty.send(handler_root.clone());
             }
         })
@@ -2284,5 +2310,83 @@ mod tests {
             "{lfs_err}"
         );
         assert!(lfs_err.contains("詳細: pointer left"), "{lfs_err}");
+    }
+
+    /// A fresh folder under the temp dir, removed when dropped.
+    #[cfg(unix)]
+    struct Scratch(PathBuf);
+
+    #[cfg(unix)]
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "vcc-git-sync-autosync-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        /// `real/Assets` and a symlink `link` to `real`; None when symlinks
+        /// cannot be made here.
+        fn symlinked_project(&self) -> Option<(PathBuf, PathBuf)> {
+            let real = self.0.join("real");
+            fs::create_dir_all(real.join("Assets")).unwrap();
+            let link = self.0.join("link");
+            std::os::unix::fs::symlink(&real, &link).ok()?;
+            Some((fs::canonicalize(&real).unwrap(), link))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn events_under_the_real_path_of_a_symlinked_root_are_kept() {
+        let scratch = Scratch::new("roots");
+        let Some((real, link)) = scratch.symlinked_project() else {
+            return;
+        };
+        let roots = event_roots(&link);
+        // macOS FSEvents reports the real path; inotify reports the watched one.
+        assert!(!ignored_under(&roots, &real.join("Assets/a.txt")));
+        assert!(!ignored_under(&roots, &link.join("Assets/a.txt")));
+        assert!(ignored_under(&roots, &real.join("Library/a.txt")));
+        assert!(ignored_under(&roots, &link.join("Temp/a.txt")));
+        assert!(ignored_under(&roots, &real));
+        assert!(ignored_under(&roots, Path::new("/elsewhere/Assets/a.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_watcher_started_through_a_symlink_reports_a_saved_file() {
+        let scratch = Scratch::new("watch");
+        let Some((real, link)) = scratch.symlinked_project() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let _watcher = ProjectWatcher::start(&link, tx).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        fs::write(real.join("Assets/saved.txt"), "saved\n").unwrap();
+        let dirty = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the save under a symlinked root reached the syncer");
+        assert_eq!(dirty, link);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_only_the_registered_root() {
+        let root = std::env::temp_dir();
+        assert_eq!(event_roots(&root), vec![root]);
     }
 }
