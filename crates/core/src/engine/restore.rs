@@ -89,8 +89,12 @@ pub struct HistoryEntry {
     pub committed_utc: String,
     /// The PC that made it, from the automatic commit message. Empty when unknown.
     pub host: String,
-    /// `import`, `auto`, `restore`, `recover`, `conflict-save`, or `other`.
+    /// `import`, `auto`, `auto-merge` (the two PCs' changes merged by
+    /// themselves, DESIGN §6.4), `restore`, `recover`, `conflict-save`, or `other`.
     pub kind: String,
+    /// The safe auto-merge made this commit (`kind` is `auto-merge`).
+    /// Shown as 自動でまとめた. Added 2026-12-04.
+    pub auto_merged: bool,
     /// For `restore`: the commit that was put back.
     pub restored_from: Option<String>,
     pub message: String,
@@ -839,6 +843,7 @@ fn entry_from(
         committed_at: commit.local_time.clone(),
         committed_utc: format_unix_seconds(commit.unix),
         host,
+        auto_merged: kind == "auto-merge",
         kind,
         restored_from,
         message: commit.subject.clone(),
@@ -877,6 +882,11 @@ pub(super) fn describe(subject: &str) -> (String, String, Option<String>) {
             .unwrap_or_default()
     };
     match words.first().copied() {
+        // `auto: merge <host> <stamp> (+N/-M files) parent <oid>`. An
+        // ordinary commit of a PC called "merge" has `(+` one word earlier.
+        Some("merge") if words.get(3).is_some_and(|word| word.starts_with("(+")) => {
+            ("auto-merge".to_string(), host_at(1), None)
+        }
         Some("recover") => ("recover".to_string(), host_at(2), None),
         Some("conflict-save") => ("conflict-save".to_string(), host_at(1), None),
         Some(_) if words.get(2) == Some(&"restore") => {
@@ -1031,6 +1041,15 @@ mod tests {
             "pc-b"
         );
         assert_eq!(describe("auto: conflict-save pc-a 2026").1, "pc-a");
+        assert_eq!(
+            describe("auto: merge pc-b 20261204T010203Z (+2/-1 files) parent abc"),
+            ("auto-merge".to_string(), "pc-b".to_string(), None)
+        );
+        // A PC named "merge" making an ordinary commit is not an auto-merge.
+        assert_eq!(
+            describe("auto: merge 20261204T010203Z (+2/-1 files)"),
+            ("auto".to_string(), "merge".to_string(), None)
+        );
         assert_eq!(describe("initial import").0, "other");
     }
 

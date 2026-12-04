@@ -168,7 +168,13 @@ document.querySelector("#add").addEventListener("click", async () => {
 
 // ---- M3b: sync state, notices, conflict screen, settings, token ----
 
-const KIND_LABEL = { conflict: "競合", lock: "ロック", offline: "オフライン", error: "エラー" };
+const KIND_LABEL = {
+  conflict: "競合",
+  lock: "ロック",
+  offline: "オフライン",
+  error: "エラー",
+  "peer-conflict": "相手の競合",
+};
 const STATE_LABEL = {
   starting: "確認中",
   idle: "同期済み",
@@ -180,6 +186,7 @@ const STATE_LABEL = {
   "unity-crash-suspected": "要確認（Unity の異常終了の疑い）",
   offline: "オフライン",
   locked: "ロック待ち",
+  "waiting-launch": "起動待ち（ほかのPCの終了を待っています）",
   error: "エラー",
 };
 
@@ -952,6 +959,7 @@ const NO_LAUNCH = [
   "paused-missing",
   "unity-crash-suspected",
   "unity-running",
+  "waiting-launch",
 ];
 
 function rowButton(label, onClick, secondary) {

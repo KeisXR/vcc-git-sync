@@ -31,13 +31,15 @@ use serde::Serialize;
 
 use crate::autostart::Autostart;
 use crate::autosync::{
-    AutoSettings, HubHandle, NoticeKind, NoticeSink, OptionsFactory, ProjectStatus, SyncHub,
-    SyncNotice,
+    AnnouncedNotices, AutoSettings, HubHandle, NoticeKind, NoticeSink, OptionsFactory,
+    ProjectStatus, RetractSink, SessionTiming, SyncHub, SyncNotice,
 };
 use crate::conflict::{self, Choice, ConflictView};
 use crate::connection::ConnectionString;
 use crate::credentials::CredentialStore;
-use crate::engine::{Engine, EngineOptions, EngineReport, RecoverChoice, PACKAGES_UNREADABLE};
+use crate::engine::{
+    Engine, EngineOptions, EngineReport, RecoverChoice, SessionLock, PACKAGES_UNREADABLE,
+};
 use crate::error::{Error, Result};
 use crate::forgejo::{
     normalize_passphrase, pair_token_name, same_remote, server_base, AccessReport, ForgejoClient,
@@ -184,6 +186,11 @@ pub struct AppService {
     /// Previous statuses kept visible while [`Self::start`] swaps the hub
     /// (e.g. after saving settings), so the UI does not flash "停止中".
     restarting_statuses: Mutex<Vec<ProjectStatus>>,
+    /// What each project's syncer said last, kept across hub restarts so a
+    /// restart does not say it again (DESIGN §22, 2026-12-04).
+    announced: AnnouncedNotices,
+    /// Session lock and wait-launch intervals (tests shorten them).
+    timing: SessionTiming,
 }
 
 impl AppService {
@@ -206,7 +213,15 @@ impl AppService {
             engine_wait: ENGINE_WAIT,
             switching: Mutex::new(()),
             restarting_statuses: Mutex::new(Vec::new()),
+            announced: AnnouncedNotices::new(),
+            timing: SessionTiming::default(),
         }
+    }
+
+    /// Replaces the session lock and wait-launch intervals.
+    pub fn with_session_timing(mut self, timing: SessionTiming) -> Self {
+        self.timing = timing;
+        self
     }
 
     /// Replaces how long a launch or recovery waits for the engine lock.
@@ -305,8 +320,21 @@ impl AppService {
                     hook(notice);
                 }
             });
+            let retract_log = self.log.clone();
+            let retract: RetractSink = Arc::new(move |path: &str, key: &str| {
+                if let Ok(mut log) = retract_log.lock() {
+                    log.items.retain(|item| {
+                        !(item.notice.kind == NoticeKind::PeerConflict
+                            && item.notice.path == path
+                            && item.notice.key == key)
+                    });
+                }
+            });
             let paths = self.eligible()?;
-            let hub = SyncHub::new(self.settings(), factory, sink);
+            let hub = SyncHub::new(self.settings(), factory, sink)
+                .with_timing(self.timing)
+                .with_announced(self.announced.clone())
+                .with_retract(retract);
             let handle = hub.spawn(Duration::from_millis(500));
             handle.enable(paths);
             if let Ok(mut slot) = self.hub.lock() {
@@ -481,6 +509,7 @@ impl AppService {
         let engine = self.engine_for(project)?;
         let report = self.wait_engine(|| conflict::apply(&engine, choices))?;
         if report.phase == "synced" || report.pushed {
+            self.announced.clear(project);
             if let Ok(slot) = self.hub.lock() {
                 if let Some(handle) = slot.as_ref() {
                     handle.resolved(project.to_path_buf());
@@ -1302,6 +1331,11 @@ fn tray_attention(statuses: &[ProjectStatus]) -> Option<(String, String)> {
         ("エラー".to_string(), "同期できないプロジェクトがあります")
     } else if count("locked") > 0 {
         ("ロック待ち".to_string(), "ほかのPCが編集中のため送れません")
+    } else if count("waiting-launch") > 0 {
+        (
+            "起動待ち".to_string(),
+            "ほかのPCの終了を待って、同期してから Unity を開きます",
+        )
     } else if count("offline") > 0 {
         (
             "オフライン".to_string(),
@@ -1366,6 +1400,7 @@ pub fn notice_title(notice: &SyncNotice) -> String {
         NoticeKind::Lock => "ロック",
         NoticeKind::Offline => "オフライン",
         NoticeKind::Error => "エラー",
+        NoticeKind::PeerConflict => "相手の競合",
     };
     format!("[{tag}] {}", notice.project)
 }
@@ -1385,6 +1420,15 @@ pub struct LaunchOutcome {
     /// The editor that was started, or would have been.
     pub editor: String,
     pub report: EngineReport,
+    /// The PC whose lock stopped the launch, and its last heartbeat (UTC,
+    /// RFC 3339). Added 2026-12-04, like `lock_stale`.
+    pub lock_owner: Option<String>,
+    pub lock_heartbeat_at: Option<String>,
+    /// That lock is stale-suspected: [`AppService::takeover_lock`] may take it.
+    pub lock_stale: bool,
+    /// That lock's commit, set with `lock_owner`: the `observed_oid` to pass
+    /// to [`AppService::takeover_lock`]. Added 2026-12-04.
+    pub lock_oid: Option<String>,
 }
 
 /// The recovery screen of a project paused as `open-unsynced`. Read-only.
@@ -1430,8 +1474,77 @@ impl AppService {
                 launch_reason(&report)
             },
             editor: editor.display().to_string(),
+            lock_owner: report.lock_owner.clone(),
+            lock_heartbeat_at: report.lock_heartbeat_at.clone(),
+            lock_stale: report.phase == "stale-suspected",
+            lock_oid: report
+                .lock_owner
+                .as_ref()
+                .filter(|_| !report.lock_oid.is_empty())
+                .map(|_| report.lock_oid.clone()),
             report,
         })
+    }
+
+    /// "終わったら起動" (DESIGN §10.1): the worker looks at the lock every
+    /// few seconds and, once the other PC has let go, runs the same launch
+    /// as [`Self::launch_unity`]. Refused, with nothing started, for a
+    /// project that is not started, while Unity is open here, or when no
+    /// editor is found. The row shows `waiting-launch` until it launches or
+    /// [`Self::cancel_wait_launch`], [`Self::stop`], a switch-off, or Unity
+    /// opening here ends the wait.
+    pub fn start_wait_launch(&self, project: &Path) -> Result<()> {
+        self.require_started(project)?;
+        if self.unity_open(project) {
+            return Err(unity_open());
+        }
+        let editor = crate::editor::find_editor(project, &self.settings().unity_path)?;
+        // Best effort: the name of the PC waited for, for the row.
+        let host = self
+            .engine_for(project)
+            .and_then(|engine| engine.peek_remote_lock(None))
+            .ok()
+            .and_then(|lock| lock.owner_host);
+        let slot = self.hub.lock().map_err(|_| Error::Busy)?;
+        let handle = slot.as_ref().ok_or_else(not_started)?;
+        if handle.start_wait_launch(project.to_path_buf(), editor, host) {
+            Ok(())
+        } else {
+            Err(not_started())
+        }
+    }
+
+    /// Stop waiting. Nothing else changes; a launch that already started is not undone.
+    pub fn cancel_wait_launch(&self, project: &Path) -> Result<()> {
+        let slot = self.hub.lock().map_err(|_| Error::Busy)?;
+        let handle = slot.as_ref().ok_or_else(not_started)?;
+        handle.cancel_wait_launch(project.to_path_buf());
+        Ok(())
+    }
+
+    /// Take over another PC's stale-suspected lock (DESIGN §6.3), only by
+    /// compare-and-swap against `observed_oid`, the lock the user was shown.
+    /// A live or changed lock is refused. `main` is not sent; the lock is
+    /// held as a session lock until Unity has been opened and closed, or
+    /// until the next push after the launch grace.
+    pub fn takeover_lock(&self, project: &Path, observed_oid: &str) -> Result<SessionLock> {
+        let _busy = self.row_action.try_lock().map_err(|_| row_busy())?;
+        self.require_started(project)?;
+        let engine = self.engine_for(project)?;
+        self.wait_engine(|| engine.takeover_stale_lock(observed_oid))
+            .map_err(plain)
+    }
+
+    /// The user has seen that the session lock was lost while Unity was
+    /// open: automatic sending resumes (a divergence becomes a conflict
+    /// save as always; nothing is overwritten).
+    pub fn acknowledge_lock_lost(&self, project: &Path) -> Result<()> {
+        self.require_started(project)?;
+        let engine = self.engine_for(project)?;
+        self.wait_engine(|| engine.clear_session_lock_lost())
+            .map_err(plain)?;
+        self.resume(project);
+        Ok(())
     }
 
     /// What the recovery choice would act on. Does not change the worktree.
@@ -1493,6 +1606,7 @@ impl AppService {
     }
 
     fn resume(&self, project: &Path) {
+        self.announced.clear(project);
         if let Ok(slot) = self.hub.lock() {
             if let Some(handle) = slot.as_ref() {
                 handle.resolved(project.to_path_buf());
@@ -1551,8 +1665,23 @@ pub fn launch_reason(report: &EngineReport) -> String {
         "open-unsynced" => "前回の同期の途中で Unity が開かれた状態のままです。先に「同期をやり直す」か「この状態を記録する」を選んでください。",
         "paused-conflict" => "競合しています。先に「競合を解決する」でファイルごとに選んでください。",
         "offline" | "pending-push" | "release-pending" => "サーバーに届かないため、最新にできませんでした。つながってから、もう一度押してください。",
+        "locked" | "stale-suspected" if report.lock_owner.is_some() => {
+            let host = report.lock_owner.as_deref().unwrap_or_default();
+            let seen = report
+                .lock_heartbeat_at
+                .as_deref()
+                .map(|at| format!("、最後の応答 {at}"))
+                .unwrap_or_default();
+            let text = if report.phase == "locked" {
+                format!("{host} が編集中（ロック{seen}）のため、起動しませんでした。終わるのを待って起動することもできます。")
+            } else {
+                format!("{host} のロックが古くなっている疑いがあります（{}）。自動では奪いません。そのPCを確認するか、引き継いでください。", seen.trim_start_matches('、'))
+            };
+            return finish_reason(text, report);
+        }
         "locked" => "ほかのPCが編集中（ロック）のため、最新にできませんでした。",
         "stale-suspected" => "ほかのPCのロックが古くなっている疑いがあります。自動では奪いません。そのPCを確認してください。",
+        "lock-lost" if report.lock_state == "lost" => "ロックがほかのPCに移った（または外された）ままのため、起動しませんでした。このPCの変更は送らずに残してあります。相手のPCの変更を確かめて「再開」を選んでから、もう一度押してください。",
         "lock-unknown" | "lock-lost" | "lock-ref-unsupported" => "ロックの状態を読めないため、最新か確かめられませんでした。",
         "lfs-incomplete" => "LFS のファイルの取得が終わっていません。",
         "resolve-failed" if report.resolve_state == PACKAGES_UNREADABLE => "Packages のファイル（manifest.json か vpm-manifest.json）を読めません。中身を直してから、もう一度押してください。",
@@ -1561,6 +1690,10 @@ pub fn launch_reason(report: &EngineReport) -> String {
         _ if report.synced => "Unity が開いています。",
         _ => "同期が完了していません。",
     };
+    finish_reason(text.to_string(), report)
+}
+
+fn finish_reason(text: String, report: &EngineReport) -> String {
     let mut parts = vec![format!("{text}（{}）", report.phase)];
     parts.extend(
         report

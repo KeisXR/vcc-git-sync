@@ -473,7 +473,8 @@ fn engine_push_has_no_lock_and_recover_prints_the_conflict_text() {
         .status()
         .unwrap()
         .success());
-    fs::write(dest.join("left.txt"), "left\n").unwrap();
+    // Both PCs add the same file: the safe auto-merge (DESIGN §6.4) must refuse.
+    fs::write(dest.join("shared.txt"), "left\n").unwrap();
     assert!(run(&[
         "sync",
         "--repo",
@@ -488,7 +489,7 @@ fn engine_push_has_no_lock_and_recover_prints_the_conflict_text() {
     ])
     .status
     .success());
-    fs::write(other.join("right.txt"), "right\n").unwrap();
+    fs::write(other.join("shared.txt"), "right\n").unwrap();
     let conflict = run(&[
         "sync",
         "--repo",
@@ -515,7 +516,11 @@ fn engine_push_has_no_lock_and_recover_prints_the_conflict_text() {
         conflict_out.contains("両方の変更は自動では統合されません"),
         "{conflict_out}"
     );
-    assert!(conflict_out.contains("right.txt"), "{conflict_out}");
+    assert!(conflict_out.contains("shared.txt"), "{conflict_out}");
+    assert!(
+        conflict_out.contains("自動ではまとめませんでした"),
+        "{conflict_out}"
+    );
     let head = Command::new("git")
         .current_dir(&other)
         .args(["rev-parse", "HEAD"])
@@ -542,7 +547,7 @@ fn engine_push_has_no_lock_and_recover_prints_the_conflict_text() {
         String::from_utf8_lossy(&preview.stderr)
     );
     assert!(String::from_utf8_lossy(&preview.stdout).contains("作業ツリーは変えません"));
-    assert_eq!(fs::read(other.join("right.txt")).unwrap(), b"right\n");
+    assert_eq!(fs::read(other.join("shared.txt")).unwrap(), b"right\n");
     let head_after = Command::new("git")
         .current_dir(&other)
         .args(["rev-parse", "HEAD"])

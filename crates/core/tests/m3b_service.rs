@@ -283,52 +283,87 @@ fn tray_label(service: &AppService, enabled: usize) -> String {
 
 #[test]
 fn a_conflict_reaches_the_log_and_is_resolved_through_the_service() {
+    use vcc_git_sync::autosync::NoticeKind;
     let w = World::new();
     let service = w.service();
     service.start().unwrap();
     wait_for("both projects idle", 60, || both_idle(&service));
 
-    // Unity is open on PC-B: it keeps its edit while PC-A sends first.
+    // Unity opens on PC-B: PC-B takes the session lock (DESIGN §6.3), so
+    // PC-A keeps its edit as a local commit until PC-B has sent its own.
     fs::create_dir_all(w.b.join("Temp")).unwrap();
     fs::write(w.b.join("Temp").join("UnityLockfile"), "").unwrap();
+    wait_for("PC-B to hold the session lock", 60, || {
+        bare_has(&w.bare, "refs/vcc-git-sync/lock")
+    });
     let note = |dir: &Path| dir.join("Assets").join("note.txt");
     fs::write(note(&w.a), "from A\n").unwrap();
     fs::write(note(&w.b), "from B, longer\n").unwrap();
-    wait_for("PC-A to push", 60, || {
-        Command::new("git")
-            .current_dir(&w.bare)
-            .args(["show", "refs/heads/main:Assets/note.txt"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("from A"))
-            .unwrap_or(false)
+    wait_for("PC-A to wait for the lock", 60, || {
+        service.statuses().iter().any(|s| {
+            Path::new(&s.path) == w.a.as_path()
+                && s.state == "locked"
+                && s.lock_owner.is_some()
+                && s.lock_heartbeat_at.is_some()
+        })
     });
     fs::remove_file(w.b.join("Temp").join("UnityLockfile")).unwrap();
     wait_for("the conflict notice", 60, || {
         service
             .notices()
             .iter()
-            .any(|n| n.notice.kind == vcc_git_sync::autosync::NoticeKind::Conflict)
+            .any(|n| n.notice.kind == NoticeKind::Conflict)
     });
-    let notices = service.notices();
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(notices[0].notice.project, "pc-b");
+    let conflicts: Vec<_> = service
+        .notices()
+        .into_iter()
+        .filter(|n| n.notice.kind == NoticeKind::Conflict)
+        .collect();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts[0].notice.project, "pc-a");
     // The notice carries the folder spelled like the status row, so a screen
     // can find the row even when two projects share a folder name.
     assert!(
         service
             .statuses()
             .iter()
-            .any(|s| s.path == notices[0].notice.path),
-        "{notices:?}"
+            .any(|s| s.path == conflicts[0].notice.path),
+        "{conflicts:?}"
     );
-    assert!(vcc_git_sync::pathsafe::same_path(Path::new(&notices[0].notice.path), &w.b).unwrap());
+    assert!(vcc_git_sync::pathsafe::same_path(Path::new(&conflicts[0].notice.path), &w.a).unwrap());
+    // The statuses are published after the worker's tick ends.
+    wait_for("the tray to say a conflict waits", 30, || {
+        service.tray(2).label.starts_with("要対応")
+    });
+    // PC-B is told once that PC-A saved a conflict branch; it is not paused.
+    wait_for("PC-B's peer-conflict notice", 60, || {
+        service
+            .notices()
+            .iter()
+            .any(|n| n.notice.kind == NoticeKind::PeerConflict)
+    });
+    let peer: Vec<_> = service
+        .notices()
+        .into_iter()
+        .filter(|n| n.notice.kind == NoticeKind::PeerConflict)
+        .collect();
+    assert_eq!(peer.len(), 1, "{peer:?}");
+    assert_eq!(peer[0].notice.project, "pc-b");
     assert!(
-        service.tray(2).label.starts_with("要対応"),
-        "{:?}",
-        service.tray(2)
+        peer[0].notice.key.starts_with("vcc-git-sync/conflict/"),
+        "{peer:?}"
+    );
+    assert!(peer[0].notice.message.contains("相手の PC（"), "{peer:?}");
+    assert!(
+        peer[0].notice.message.contains("何もしなくて大丈夫"),
+        "{peer:?}"
+    );
+    assert_eq!(
+        vcc_git_sync::service::notice_title(&peer[0].notice),
+        "[相手の競合] pc-b"
     );
 
-    let view = service.conflict_view(&w.b).unwrap();
+    let view = service.conflict_view(&w.a).unwrap();
     assert_eq!(view.conflict_count, 1, "{view:?}");
     let file = &view.files[0];
     assert_eq!(file.file.path, "Assets/note.txt");
@@ -336,12 +371,12 @@ fn a_conflict_reaches_the_log_and_is_resolved_through_the_service() {
     // Not started project paths are refused.
     assert!(service.conflict_view(&w.tmp.path.join("source")).is_err());
     // Missing choice is refused; the worktree is untouched.
-    assert!(service.conflict_apply(&w.b, &[]).is_err());
-    assert_eq!(fs::read_to_string(note(&w.b)).unwrap(), "from B, longer\n");
+    assert!(service.conflict_apply(&w.a, &[]).is_err());
+    assert_eq!(fs::read_to_string(note(&w.a)).unwrap(), "from A\n");
 
     let report = service
         .conflict_apply(
-            &w.b,
+            &w.a,
             &[Choice {
                 path: "Assets/note.txt".to_string(),
                 take: Take::Local,
@@ -352,22 +387,33 @@ fn a_conflict_reaches_the_log_and_is_resolved_through_the_service() {
     // The screen and the tray read the statuses right after the apply. They
     // must not keep showing the conflict until the worker's next cycle ends.
     let after = service.statuses();
-    let b_status = after
+    let a_status = after
         .iter()
-        .find(|s| Path::new(&s.path) == w.b.as_path())
+        .find(|s| Path::new(&s.path) == w.a.as_path())
         .unwrap_or_else(|| panic!("{after:?}"));
-    assert_ne!(b_status.state, "paused-conflict", "{after:?}");
+    assert_ne!(a_status.state, "paused-conflict", "{after:?}");
     assert!(
         !service.tray(2).label.starts_with("要対応"),
         "{:?}",
         service.tray(2)
     );
-    wait_for("PC-A to take PC-B's choice", 60, || {
-        fs::read_to_string(note(&w.a)).unwrap_or_default() == "from B, longer\n"
+    wait_for("PC-B to take PC-A's choice", 60, || {
+        fs::read_to_string(note(&w.b)).unwrap_or_default() == "from A\n"
     });
     wait_for("both projects idle again", 60, || both_idle(&service));
+    // PC-A's branch is in `main` now: PC-B's notice is withdrawn by itself.
+    wait_for("the peer-conflict notice to be withdrawn", 60, || {
+        service
+            .notices()
+            .iter()
+            .all(|n| n.notice.kind != NoticeKind::PeerConflict)
+    });
+    // What is left: PC-A's lock wait while PC-B had Unity open, and its conflict.
+    let kinds: Vec<NoticeKind> = service.notices().iter().map(|n| n.notice.kind).collect();
+    assert_eq!(kinds, vec![NoticeKind::Lock, NoticeKind::Conflict]);
+    service.dismiss(Some(service.notices()[1].id));
     assert_eq!(service.notices().len(), 1);
-    service.dismiss(Some(service.notices()[0].id));
+    service.dismiss(None);
     assert!(service.notices().is_empty());
     service.stop();
 }
@@ -459,6 +505,11 @@ fn the_tray_text_follows_the_worst_state_and_claims_sync_only_when_every_project
         unity_process_check: "off".to_string(),
         last_run: None,
         last_ok: ok.then(|| "t".to_string()),
+        lock_owner: None,
+        lock_heartbeat_at: None,
+        lock_stale: false,
+        lock_oid: None,
+        waiting_launch: false,
     };
     assert_eq!(tray_for(&[], 0).label, "停止中");
     assert_eq!(tray_for(&[status("idle", true)], 1).label, "同期済み 1 件");
@@ -503,6 +554,11 @@ fn the_tray_says_what_stopped_and_the_menu_line_follows_the_live_state() {
         unity_process_check: "off".to_string(),
         last_run: None,
         last_ok: Some("t".to_string()),
+        lock_owner: None,
+        lock_heartbeat_at: None,
+        lock_stale: false,
+        lock_oid: None,
+        waiting_launch: false,
     };
     // One kind of stop: say which, and what to do. Not "競合など" for a
     // missing folder or a suspected Unity crash.
@@ -987,5 +1043,191 @@ fn restore_apply_expecting_refuses_what_the_view_did_not_show() {
         !w.b.join("Assets").join("fromb.txt").exists()
             && !w.b.join("Assets").join("mine.txt").exists()
     });
+    service.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-04: notices across hub restarts, "終わったら起動", lock owner on launch
+
+fn direct_engine(w: &World, path: &Path, id: &str, host: &str) -> Engine {
+    let url = vcc_git_sync::pathsafe::file_url(&w.bare).unwrap();
+    Engine::open(
+        path,
+        EngineOptions::new(&url, id, host)
+            .disk_margin_bytes(0)
+            .vrc_get(w.tmp.path.join("missing-vrc-get").display().to_string()),
+    )
+    .unwrap()
+}
+
+/// Retries while the service's worker holds the engine lock.
+fn when_free<T>(mut op: impl FnMut() -> vcc_git_sync::error::Result<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match op() {
+            Err(vcc_git_sync::error::Error::Busy) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
+fn state_of(service: &AppService, path: &Path) -> Option<vcc_git_sync::autosync::ProjectStatus> {
+    service
+        .statuses()
+        .into_iter()
+        .find(|s| Path::new(&s.path) == path)
+}
+
+#[test]
+fn a_conflict_is_told_once_across_hub_restarts_and_again_by_a_new_app() {
+    use std::sync::atomic::AtomicUsize;
+    use vcc_git_sync::autosync::{NoticeKind, SyncNotice};
+    let w = World::new();
+    // PC-B is already paused on a conflict when the app starts.
+    fs::write(w.a.join("Assets/note.txt"), "A\n").unwrap();
+    let a = direct_engine(&w, &w.a, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "pc-a");
+    assert_eq!(a.push().unwrap().phase, "synced");
+    fs::write(w.b.join("Assets/note.txt"), "B, longer\n").unwrap();
+    let b = direct_engine(&w, &w.b, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "pc-b");
+    assert_eq!(b.push().unwrap().phase, "paused-conflict");
+    let told = Arc::new(AtomicUsize::new(0));
+    let counter = told.clone();
+    let service = w
+        .service()
+        .with_notice_hook(Arc::new(move |notice: SyncNotice| {
+            if notice.kind == NoticeKind::Conflict {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    let conflicts = |service: &AppService| {
+        service
+            .notices()
+            .iter()
+            .filter(|n| n.notice.kind == NoticeKind::Conflict)
+            .count()
+    };
+    let paused = |service: &AppService| {
+        state_of(service, &w.b).is_some_and(|s| s.state == "paused-conflict")
+    };
+    service.start().unwrap();
+    wait_for("the conflict notice", 60, || conflicts(&service) == 1);
+    wait_for("PC-B paused", 60, || paused(&service));
+    // Saving the settings and starting again make new syncers. Once each
+    // has shown the pause, the notice has been decided: not again.
+    service.save_settings(&service.settings()).unwrap();
+    wait_for("PC-B paused after the restart", 60, || paused(&service));
+    service.start().unwrap();
+    wait_for("PC-B paused after the second start", 60, || {
+        paused(&service)
+    });
+    assert_eq!(told.load(Ordering::SeqCst), 1);
+    assert_eq!(conflicts(&service), 1, "{:?}", service.notices());
+    service.stop();
+    // A new app process (a new service) says it once again.
+    let fresh = w.service();
+    fresh.start().unwrap();
+    wait_for("the new app's conflict notice", 60, || {
+        conflicts(&fresh) == 1
+    });
+    wait_for("PC-B paused in the new app", 60, || paused(&fresh));
+    assert_eq!(conflicts(&fresh), 1);
+    fresh.stop();
+}
+
+#[test]
+fn a_launch_names_the_other_pc_and_can_wait_for_it_through_the_service() {
+    use vcc_git_sync::autosync::SessionTiming;
+    let w = World::new();
+    let mut settings = AutoSettings::load(&w.config);
+    settings.debounce_seconds = 3600;
+    settings.pull_interval_seconds = 3600;
+    settings.save(&w.config).unwrap();
+    let service = w
+        .service()
+        .with_engine_wait(Duration::from_secs(5))
+        .with_session_timing(SessionTiming {
+            heartbeat: Duration::from_secs(300),
+            wait_launch_poll: Duration::from_millis(200),
+            launch_grace: Duration::from_secs(3600),
+        });
+    // Not started: refused.
+    assert!(service.start_wait_launch(&w.b).is_err());
+    service.start().unwrap();
+    wait_for("both first cycles", 60, || both_idle(&service));
+    // No editor: refused, nothing waits.
+    set_unity_path(&w.config, &w.tmp.path.join("no-such-unity"));
+    let err = service.start_wait_launch(&w.b).unwrap_err().to_string();
+    assert!(err.contains("見つかりません"), "{err}");
+    let stub = unity_stub(&w.tmp.path);
+    set_unity_path(&w.config, &stub);
+    // Unity open here: refused.
+    fs::create_dir_all(w.b.join("Temp")).unwrap();
+    fs::write(w.b.join("Temp").join("UnityLockfile"), "").unwrap();
+    let err = service.start_wait_launch(&w.b).unwrap_err().to_string();
+    assert!(err.contains("Unity が開いています"), "{err}");
+    fs::remove_file(w.b.join("Temp").join("UnityLockfile")).unwrap();
+    assert!(state_of(&service, &w.b).is_some_and(|s| !s.waiting_launch));
+
+    // Another PC holds the session lock.
+    let other = direct_engine(&w, &w.a, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "pc-a");
+    let held = when_free(|| other.acquire_session_lock());
+    assert_eq!(held.state, "mine");
+    let blocked = service.launch_unity(&w.b).unwrap();
+    assert!(!blocked.launched, "{blocked:?}");
+    assert_eq!(blocked.lock_owner.as_deref(), Some("pc-a"));
+    assert!(blocked.lock_heartbeat_at.is_some());
+    assert!(!blocked.lock_stale);
+    assert_eq!(blocked.lock_oid.as_deref(), Some(held.oid.as_str()));
+    assert!(
+        blocked.reason.contains("pc-a が編集中"),
+        "{}",
+        blocked.reason
+    );
+    // A live lock is not taken over.
+    let err = service
+        .takeover_lock(&w.b, &held.oid)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("まだ応答があります"), "{err}");
+    let launched = w.tmp.path.join("launched.txt");
+    assert!(!launched.exists());
+
+    // Wait, then cancel: nothing starts even after the lock is free.
+    service.start_wait_launch(&w.b).unwrap();
+    let waiting = state_of(&service, &w.b).unwrap();
+    assert_eq!(waiting.state, "waiting-launch", "{waiting:?}");
+    assert!(waiting.waiting_launch);
+    assert!(
+        waiting.message.contains("の終了を待っています"),
+        "{waiting:?}"
+    );
+    wait_for("the owner on the waiting row", 30, || {
+        state_of(&service, &w.b).is_some_and(|s| {
+            s.message == "pc-a の終了を待っています。終わり次第、自動で同期して Unity を開きます。"
+        })
+    });
+    // The row carries the oid to take over, as the launch outcome did.
+    wait_for("the lock oid on the waiting row", 30, || {
+        state_of(&service, &w.b).and_then(|s| s.lock_oid) == Some(held.oid.clone())
+    });
+    assert_eq!(service.tray(2).label, "起動待ち");
+    service.cancel_wait_launch(&w.b).unwrap();
+    wait_for("the wait to end", 30, || {
+        state_of(&service, &w.b).is_some_and(|s| !s.waiting_launch && s.state != "waiting-launch")
+    });
+
+    // Wait again; when the other PC lets go, the launch runs by itself.
+    service.start_wait_launch(&w.b).unwrap();
+    when_free(|| other.release_session_lock());
+    wait_for("the launch after the other PC let go", 60, || {
+        launched.exists()
+    });
+    wait_for("the row to stop waiting", 30, || {
+        state_of(&service, &w.b).is_some_and(|s| !s.waiting_launch)
+    });
+    let args = fs::read_to_string(&launched).unwrap();
+    assert!(args.contains("-projectPath"), "{args}");
     service.stop();
 }
