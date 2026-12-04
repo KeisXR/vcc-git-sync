@@ -26,6 +26,7 @@ use crate::templates::{
 };
 use crate::timefmt::{now_rfc3339, stamp_for_path};
 
+mod conflicts;
 mod history;
 pub(crate) use history::{LoggedCommit, TreeEntry};
 
@@ -2784,7 +2785,7 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["worktree", "add", "--detach", dest, git_ref] => dest_ok(dest) && extract_ref_ok(git_ref),
         _ => false,
     };
-    if allowed || history::allowed(args) {
+    if allowed || history::allowed(args) || conflicts::allowed(args) {
         Ok(())
     } else {
         Err(Error::safety(format!(

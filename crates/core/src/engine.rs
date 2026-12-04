@@ -52,6 +52,11 @@ const RELEASE_PENDING_TEXT: &str =
 
 pub use crate::git_ops::UnityProbe;
 
+mod automerge;
+mod session;
+pub use automerge::{PeerConflict, PeerConflictScan};
+pub use session::SessionLock;
+
 mod restore;
 pub use restore::{
     HistoryEntry, HistoryFile, HistoryReport, RestoreChange, RestorePlan, RestoreReport,
@@ -84,6 +89,11 @@ pub struct EngineOptions {
     /// and the engine lock must not be held for that long. The CLI keeps
     /// waiting for the launcher, as before.
     pub detach_unity: bool,
+    /// After a divergence has been saved to a conflict branch on the server,
+    /// merge the two sides when they changed different files and every
+    /// safety rule of DESIGN §6.4 holds (2026-12-04). Default is on. Only
+    /// while the engine lock is on and Unity is closed.
+    pub auto_merge: bool,
 }
 
 impl EngineOptions {
@@ -106,6 +116,7 @@ impl EngineOptions {
             stale_after_ms: 30 * 60 * 1000,
             allow_locked_push: false,
             detach_unity: false,
+            auto_merge: true,
         }
     }
 
@@ -159,6 +170,11 @@ impl EngineOptions {
 
     pub fn detach_unity(mut self, on: bool) -> Self {
         self.detach_unity = on;
+        self
+    }
+
+    pub fn auto_merge(mut self, on: bool) -> Self {
+        self.auto_merge = on;
         self
     }
 }
@@ -237,6 +253,13 @@ pub struct EngineReport {
     pub unpushed: u32,
     /// Per-path view of a paused conflict. Empty for every other phase.
     pub files: Vec<ConflictPath>,
+    /// The two sides changed different files and were merged without the
+    /// user (DESIGN §6.4, 2026-12-04). The conflict branch was sent first.
+    pub auto_merged: bool,
+    /// The PC name in another PC's lock (`other` or `stale-suspected`).
+    pub lock_owner: Option<String>,
+    /// The `heartbeat_at` (UTC, RFC 3339) of another PC's lock.
+    pub lock_heartbeat_at: Option<String>,
 }
 
 impl EngineReport {
@@ -272,6 +295,9 @@ impl EngineReport {
             lock_temporary: false,
             unpushed: 0,
             files: Vec::new(),
+            auto_merged: false,
+            lock_owner: None,
+            lock_heartbeat_at: None,
         }
     }
 }
@@ -312,6 +338,18 @@ struct Persisted {
     lock_state: String,
     #[serde(default)]
     lock_oid: String,
+    /// The lock is held for a Unity session (§6.3): pushes keep it, and
+    /// only the end of the session releases it.
+    #[serde(default)]
+    session_lock: bool,
+    /// A heartbeat found another PC's lock. Automatic sending stays off
+    /// until the user acts (§6.3).
+    #[serde(default)]
+    session_lock_lost: bool,
+    /// The conflict was not auto-merged for a passing reason (Unity open,
+    /// the conflict branch not sent yet, the lock busy). Try again later.
+    #[serde(default)]
+    auto_merge_retry: bool,
 }
 
 impl Default for Persisted {
@@ -330,6 +368,9 @@ impl Default for Persisted {
             lock_temporary: false,
             lock_state: String::new(),
             lock_oid: String::new(),
+            session_lock: false,
+            session_lock_lost: false,
+            auto_merge_retry: false,
         }
     }
 }
@@ -722,11 +763,55 @@ impl Engine {
             state.lock_temporary = false;
             state.lock_state = "free".to_string();
             state.lock_oid.clear();
+            state.session_lock = false;
         }
         write_json(&self.state_path(), &state)
     }
 
+    /// DESIGN §10.1: the session lock first (another PC's lock stops here,
+    /// before anything is pulled), then pull, push, the integrity check and
+    /// the editor. A lock this call took is released again on every way out
+    /// except a started, detached editor: the resident app keeps it for the
+    /// session and releases it after Unity has closed and the last push.
     fn launch_inner(&self) -> Result<EngineReport> {
+        let mut made_here = false;
+        if self.options.engine_lock {
+            let state = self.load_persisted();
+            // A paused project does not need the lock to say why it stops.
+            if !state.open_unsynced && state.conflict_branch.is_none() && !self.unity("start") {
+                let mut report = EngineReport::new("launch");
+                self.hydrate(&mut report);
+                let lock = self.session_acquire_inner(&mut report)?;
+                match lock.state.as_str() {
+                    "mine" => made_here = lock.acquired,
+                    // The pull says offline in its own words.
+                    "offline" => {}
+                    _ => return Ok(self.launch_blocked(report, &lock)),
+                }
+            }
+        }
+        match self.launch_synced() {
+            Ok((mut report, spawned)) => {
+                let keep = spawned && self.options.detach_unity;
+                if made_here && !keep {
+                    self.release_session_into(&mut report)?;
+                }
+                Ok(report)
+            }
+            Err(err) => {
+                if made_here {
+                    let mut scratch = EngineReport::new("launch");
+                    self.hydrate(&mut scratch);
+                    let _ = self.release_session_into(&mut scratch);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// The old launch: pull, push when ahead, integrity check, editor.
+    /// Returns the report and whether an editor was started.
+    fn launch_synced(&self) -> Result<(EngineReport, bool)> {
         let mut report = self.pull_inner(false)?;
         report.operation = "launch".to_string();
         if matches!(
@@ -747,7 +832,7 @@ impl Engine {
                 .messages
                 .push("起動しない。同期が完了していない。".to_string());
             report.messages.push("unity: not started".to_string());
-            return Ok(report);
+            return Ok((report, false));
         }
         if report.ahead > 0 || report.phase == "pending-push" || self.load_persisted().pending_push
         {
@@ -779,7 +864,7 @@ impl Engine {
                 .messages
                 .push("起動しない。同期が完了していない。".to_string());
             report.messages.push("unity: not started".to_string());
-            return Ok(report);
+            return Ok((report, false));
         }
         let integrity = integrity::inspect_project(&self.repo, self.options.large_file_bytes)?;
         report.integrity_blocking = integrity.blocking;
@@ -792,9 +877,11 @@ impl Engine {
             }
         }
         report.ready_to_launch = report.synced && !integrity.blocking && !self.unity("start");
+        let mut spawned = false;
         if report.ready_to_launch {
             if let Some(exe) = &self.options.unity_exe {
                 self.spawn_unity(exe)?;
+                spawned = true;
                 report
                     .messages
                     .push(format!("unity started: {}", exe.display()));
@@ -804,7 +891,7 @@ impl Engine {
         } else {
             report.messages.push("unity: not started".to_string());
         }
-        Ok(report)
+        Ok((report, spawned))
     }
 
     fn pull_inner(&self, retry: bool) -> Result<EngineReport> {
@@ -1292,11 +1379,17 @@ impl Engine {
         if let Some(err) = saved.push_error {
             report.messages.push(err);
         }
+        // Saved and recorded first (I-5, I-8). Only then may the two sides
+        // be merged, and only when they touched different files.
+        self.persist_from(report, false, false)?;
+        self.clear_journal()?;
+        if let Some(done) = self.try_auto_merge(report)? {
+            return Ok(done);
+        }
         report
             .messages
             .push("両方の変更は自動では統合されません。main は reset していません。".to_string());
         self.persist_from(report, false, false)?;
-        self.clear_journal()?;
         if let Err(err) = self.fill_refs(report) {
             report
                 .messages
@@ -1396,6 +1489,22 @@ impl Engine {
         let files = self.conflict_files()?;
         report.files = files.clone();
         let edits = self.per_file_edits(&files, plan)?;
+        let base = self.repo.merge_base_main()?;
+        self.send_merged_tree(report, &base, &edits, &MergeKind::PerFile)
+    }
+
+    /// Build `base` + `edits` as a commit whose parents are `origin/main`
+    /// and `HEAD`, fast-forward `main` to it, and send it without force
+    /// under the engine lock (DESIGN §6.5 ④ and the auto-merge of §6.4).
+    /// Returns a stopped report without moving `main` when the lock is not
+    /// ours; errors before `main` moved leave it where it was.
+    fn send_merged_tree(
+        &self,
+        report: &mut EngineReport,
+        base: &str,
+        edits: &[IndexEdit],
+        kind: &MergeKind,
+    ) -> Result<EngineReport> {
         let head_before = self.repo.try_rev_parse("HEAD")?;
         if let Some(stopped) = self.block_unlocked_main_push(report, false)? {
             return Ok(stopped);
@@ -1410,8 +1519,7 @@ impl Engine {
             self.release_temporary_if_held(report);
             return Err(err);
         }
-        let base = self.repo.merge_base_main()?;
-        let tree = match self.repo.write_mixed_tree(&base, &edits) {
+        let tree = match self.repo.write_mixed_tree(base, edits) {
             Ok(tree) => tree,
             Err(err) => {
                 self.release_temporary_if_held(report);
@@ -1422,11 +1530,20 @@ impl Engine {
             .repo
             .try_rev_parse("refs/remotes/origin/main")?
             .unwrap_or_else(|| "(none)".to_string());
-        let message = format!(
-            "auto: recover per-file {} {} parent {origin}",
-            self.options.host,
-            stamp_for_path()
-        );
+        let message = match kind {
+            MergeKind::PerFile => format!(
+                "auto: recover per-file {} {} parent {origin}",
+                self.options.host,
+                stamp_for_path()
+            ),
+            MergeKind::Auto {
+                changed, deleted, ..
+            } => format!(
+                "auto: merge {} {} (+{changed}/-{deleted} files) parent {origin}",
+                self.options.host,
+                stamp_for_path()
+            ),
+        };
         let oid = match self.repo.ff_to_tree_merge_commit(&tree, &message) {
             Ok(oid) => oid,
             Err(err) => {
@@ -1437,13 +1554,25 @@ impl Engine {
                 return Err(err);
             }
         };
-        report.messages.push(format!(
-            "ファイルごとに採用した。復帰コミット {oid}。相手の先端 {origin} は第1親、このPCの先端は第2親に残る。"
-        ));
-        report.messages.push(
-            "両方の変更は自動では統合されません。採用しない側は退避ブランチと履歴、LFS に残る。"
-                .to_string(),
-        );
+        match kind {
+            MergeKind::PerFile => {
+                report.messages.push(format!(
+                    "ファイルごとに採用した。復帰コミット {oid}。相手の先端 {origin} は第1親、このPCの先端は第2親に残る。"
+                ));
+                report.messages.push(
+                    "両方の変更は自動では統合されません。採用しない側は退避ブランチと履歴、LFS に残る。"
+                        .to_string(),
+                );
+            }
+            MergeKind::Auto { .. } => {
+                report.auto_merged = true;
+                report.files.clear();
+                report.messages.push(format!(
+                    "両方の PC の変更は別々のファイルだったので、自動でまとめました。まとめたコミット {oid}。相手の先端 {origin} は第1親、このPCの先端は第2親に残り、このPCの変更は {} にも退避してあります。",
+                    report.conflict_branch.as_deref().unwrap_or("退避ブランチ")
+                ));
+            }
+        }
         report.steps.push("commit-tree".to_string());
         let has_lfs = self.repo.lfs_objects_present()?;
         if let Err(err) = self.repo.lfs_checkout_if(has_lfs) {
@@ -1489,6 +1618,10 @@ impl Engine {
         }
         self.disarm_conflict(report);
         self.clear_conflict()?;
+        if let MergeKind::Auto { manifests, .. } = kind {
+            let after = manifest_hashes(self.repo.path())?;
+            self.resolve_if_needed(report, *manifests != after)?;
+        }
         self.finish_status(report)?;
         self.note_release_phase(report)?;
         Ok(report.clone())
@@ -1950,6 +2083,21 @@ impl Engine {
         }
     }
 
+    /// The other PC's name and last heartbeat, or nothing when the lock is
+    /// free, ours, or unreadable.
+    fn note_lock_owner(&self, report: &mut EngineReport, view: Option<&LockView>) {
+        match view.and_then(|view| view.body.as_ref()) {
+            Some(body) if body.owner != self.options.install_id => {
+                report.lock_owner = Some(body.host.clone());
+                report.lock_heartbeat_at = Some(body.heartbeat_at.clone());
+            }
+            _ => {
+                report.lock_owner = None;
+                report.lock_heartbeat_at = None;
+            }
+        }
+    }
+
     fn remember_mine(&self, report: &mut EngineReport, oid: &str, temporary: bool) {
         report.lock_temporary = temporary;
         report.lock_oid = oid.to_string();
@@ -1997,6 +2145,7 @@ impl Engine {
 
     fn stop_other(&self, report: &mut EngineReport, view: &LockView) -> Result<()> {
         report.lock_oid = view.oid.clone();
+        self.note_lock_owner(report, Some(view));
         report.git_push_attempted = false;
         if let Some(body) = &view.body {
             if heartbeat_is_stale(&body.heartbeat_at, self.options.stale_after_ms) {
@@ -2143,6 +2292,9 @@ impl Engine {
         report: &mut EngineReport,
     ) -> Result<Option<LockView>> {
         let read = self.repo.read_lock();
+        if let Ok(view) = &read {
+            self.note_lock_owner(report, view.as_ref());
+        }
         match &read {
             Ok(None) => {
                 report.lock_state = "free".to_string();
@@ -2213,6 +2365,9 @@ impl Engine {
                 | "release-pending"
                 | "no-remote-main"
         );
+        if let Ok(view) = &read {
+            self.note_lock_owner(report, view.as_ref());
+        }
         match read {
             Ok(None) => {
                 report.lock_state = "free".to_string();
@@ -2832,7 +2987,17 @@ impl Engine {
     }
 
     fn persist_from(&self, report: &EngineReport, open: bool, pending: bool) -> Result<()> {
+        // The session and auto-merge flags are not in the report. They stay
+        // as long as what they describe is still there.
+        let prev = self.load_persisted();
         let state = Persisted {
+            session_lock: prev.session_lock
+                && !matches!(
+                    report.lock_state.as_str(),
+                    "free" | "lost" | "other" | "stale-suspected"
+                ),
+            session_lock_lost: prev.session_lock_lost,
+            auto_merge_retry: prev.auto_merge_retry && report.conflict_branch.is_some(),
             phase: report.phase.clone(),
             conflict_branch: report.conflict_branch.clone(),
             conflict_pushed: report.conflict_pushed,
@@ -2878,6 +3043,7 @@ impl Engine {
         state.conflict_branch = None;
         state.conflict_pushed = false;
         state.pending_push = false;
+        state.auto_merge_retry = false;
         state.phase = "idle".to_string();
         write_json(&self.state_path(), &state)
     }
@@ -3123,6 +3289,19 @@ impl Engine {
         }
         Ok(edits)
     }
+}
+
+/// What [`Engine::send_merged_tree`] is finishing.
+enum MergeKind {
+    /// The user's per-file choice (§6.5 ④).
+    PerFile,
+    /// The safe auto-merge (§6.4). Counts of the other PC's paths taken in,
+    /// and the manifest hashes before, to know whether resolve must run.
+    Auto {
+        changed: u32,
+        deleted: u32,
+        manifests: (Option<String>, Option<String>),
+    },
 }
 
 struct Divergence {

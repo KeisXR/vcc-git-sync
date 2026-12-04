@@ -24,7 +24,17 @@
 //!   unreadable lock leaves the change local and raises a lock notice.
 //! - A conflict pauses the project until the user picks files (or the CLI
 //!   resolves it). Offline and lock states retry after `retry`.
-//! - Notices are raised once per state change, not once per tick.
+//! - Notices are raised once per state change, not once per tick. What was
+//!   said is kept in [`AnnouncedNotices`], which the app keeps across hub
+//!   restarts (settings saved, start again), so a restart does not say it
+//!   again (2026-12-04).
+//! - While Unity is open this PC holds the session lock and sends its
+//!   heartbeat (DESIGN §6.3, 2026-12-04). When another PC held the lock as
+//!   Unity opened, or the lock was lost meanwhile, closing Unity records the
+//!   work locally and sends nothing on its own.
+//! - A conflict found while Unity is open is announced only after it
+//!   closes, and only when the safe auto-merge (§6.4) could not take both
+//!   sides. Another PC's conflict branch is announced once, without pausing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -37,11 +47,12 @@ use std::time::{Duration, Instant};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Engine, EngineOptions, EngineReport, PACKAGES_UNREADABLE};
+use crate::engine::{Engine, EngineOptions, EngineReport, SessionLock, PACKAGES_UNREADABLE};
 use crate::error::{Error, Result};
 use crate::failure_text::{self, FailureCause};
 use crate::git_ops::unity_lockfile_present;
 use crate::missing_tool::MissingTool;
+use crate::pathsafe::path_key;
 use crate::redact::redact;
 use crate::timefmt::now_rfc3339;
 use crate::unity::{
@@ -151,6 +162,81 @@ pub enum NoticeKind {
     Lock,
     Offline,
     Error,
+    /// Another PC saved its side of a conflict to a branch on the server
+    /// (DESIGN §6.4 step 6). This PC is not paused and has nothing to do.
+    /// `key` is the branch. Added 2026-12-04.
+    #[serde(rename = "peer-conflict")]
+    PeerConflict,
+}
+
+const PEER_CONFLICT_TITLE: &str = "相手の PC で競合が起きました";
+
+/// How long the session lock and "終わったら起動" wait between steps
+/// (DESIGN §6.3, §10.1). Tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTiming {
+    /// Between two heartbeats of the session lock while Unity is open.
+    pub heartbeat: Duration,
+    /// Between two looks at the lock while a launch waits for another PC.
+    pub wait_launch_poll: Duration,
+    /// How long a session lock may be held while Unity stays closed (a
+    /// launch whose Unity never opened, an app that stopped meanwhile)
+    /// before it goes back to the next push.
+    pub launch_grace: Duration,
+}
+
+impl Default for SessionTiming {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(5 * 60),
+            wait_launch_poll: Duration::from_secs(10),
+            launch_grace: Duration::from_secs(120),
+        }
+    }
+}
+
+/// The last notice said for each project, by the project's path key. The
+/// app keeps one and hands it to every hub it starts, so a restart of the
+/// hub does not repeat a notice (DESIGN §22, 2026-12-04). A new store (a
+/// new app process) says an unresolved state once again.
+#[derive(Clone, Default)]
+pub struct AnnouncedNotices(Arc<Mutex<BTreeMap<String, (NoticeKind, String)>>>);
+
+impl AnnouncedNotices {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The key a project's notices are kept under.
+    pub fn key_for(path: &Path) -> String {
+        path_key(path).unwrap_or_else(|_| path.display().to_string())
+    }
+
+    /// Forget what was said about a project (it was resolved).
+    pub fn clear(&self, path: &Path) {
+        self.clear_key(&Self::key_for(path));
+    }
+
+    /// What was said last about a project, as `(kind, key)`.
+    pub fn last(&self, path: &Path) -> Option<(NoticeKind, String)> {
+        self.get(&Self::key_for(path))
+    }
+
+    fn get(&self, key: &str) -> Option<(NoticeKind, String)> {
+        self.0.lock().ok().and_then(|map| map.get(key).cloned())
+    }
+
+    fn set(&self, key: &str, marker: (NoticeKind, String)) {
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(key.to_string(), marker);
+        }
+    }
+
+    fn clear_key(&self, key: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(key);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -163,6 +249,9 @@ pub struct SyncNotice {
     /// two projects share a folder name. Added 2026-12-03.
     pub path: String,
     pub kind: NoticeKind,
+    /// What the notice is about within its kind: the state (`paused-conflict`,
+    /// `offline-push`, ...), or the branch for `peer-conflict`. Added 2026-12-04.
+    pub key: String,
     pub title: String,
     pub message: String,
     pub at: String,
@@ -175,7 +264,8 @@ pub struct ProjectStatus {
     pub name: String,
     /// `starting`, `idle`, `waiting`, `unity-running`, `paused-conflict`,
     /// `paused-open-unsynced`, `paused-missing` (the folder is gone),
-    /// `unity-crash-suspected`, `offline`, `locked`, or `error`.
+    /// `unity-crash-suspected`, `offline`, `locked`, `waiting-launch` (a
+    /// launch waits for another PC's lock), or `error`.
     pub state: String,
     pub phase: String,
     pub message: String,
@@ -187,6 +277,15 @@ pub struct ProjectStatus {
     pub unity_process_check: String,
     pub last_run: Option<String>,
     pub last_ok: Option<String>,
+    /// The PC that holds the lock, when it is another PC (DESIGN §6.3).
+    /// Added 2026-12-04, like the three fields after it.
+    pub lock_owner: Option<String>,
+    /// That PC's last heartbeat (UTC, RFC 3339).
+    pub lock_heartbeat_at: Option<String>,
+    /// That heartbeat is older than the stale limit (stale-suspected).
+    pub lock_stale: bool,
+    /// A launch waits for the other PC to let go (`state` is `waiting-launch`).
+    pub waiting_launch: bool,
 }
 
 /// What one tick did. Tests read `ran`; the app reads `notices`.
@@ -194,6 +293,43 @@ pub struct ProjectStatus {
 pub struct Tick {
     pub ran: Vec<String>,
     pub notices: Vec<SyncNotice>,
+    /// `(path, key)` of earlier `peer-conflict` notices that are over (the
+    /// other PC's branch reached `main` or was deleted).
+    pub retract: Vec<(String, String)>,
+}
+
+/// The session lock while Unity is open (one Unity session).
+#[derive(Debug, Default)]
+struct UnitySession {
+    /// The opening was handled (the lock was asked for).
+    open: bool,
+    /// This PC holds the session lock.
+    held: bool,
+    /// Another PC held the lock when Unity opened.
+    foreign: bool,
+    /// A heartbeat found the lock taken or gone.
+    lost: bool,
+    /// The engine was busy; ask for the lock again on the next tick.
+    acquire_pending: bool,
+    next_heartbeat: Option<Instant>,
+}
+
+/// "終わったら起動": a launch waiting for another PC's lock (DESIGN §10.1).
+#[derive(Debug, Clone)]
+struct WaitLaunch {
+    editor: PathBuf,
+    host: String,
+    known: Option<String>,
+    next_poll: Instant,
+}
+
+/// Why automatic sending waits after Unity closed (the work is committed locally).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockHold {
+    /// The session lock was lost while Unity was open. Waits for the user.
+    Lost,
+    /// Another PC held the lock while Unity was open here. Waits until it is free.
+    Foreign,
 }
 
 pub struct ProjectSyncer {
@@ -211,8 +347,20 @@ pub struct ProjectSyncer {
     retry_at: Option<Instant>,
     paused: Option<String>,
     was_unity: bool,
-    announced: Option<(NoticeKind, String)>,
+    announced: AnnouncedNotices,
+    notice_key: String,
     status: ProjectStatus,
+    options: EngineOptions,
+    timing: SessionTiming,
+    session: UnitySession,
+    hold: Option<LockHold>,
+    next_hold_check: Instant,
+    /// A conflict was found while Unity was open; say it after Unity closed.
+    conflict_notice_pending: bool,
+    wait: Option<WaitLaunch>,
+    next_peer_scan: Instant,
+    /// Since when a session lock is held while Unity is closed.
+    orphan_since: Option<Instant>,
     /// [`Self::wake`] was called and has not acted yet (Unity still open).
     woken: bool,
     /// The next Unity check reads the process list afresh (set by a wake).
@@ -230,7 +378,8 @@ impl ProjectSyncer {
         let options = options.engine_lock(true).allow_locked_push(false);
         let unity_probe = options.unity_probe.clone();
         let unity_monitor = options.unity_monitor.clone();
-        let engine = Engine::open(path, options)?;
+        let engine = Engine::open(path, options.clone())?;
+        let hold = engine.session_lock_lost().then_some(LockHold::Lost);
         // The first cycle always runs (it sends unsent commits and checks
         // the remote), but nobody saved anything just because the syncer
         // started (switch on, settings saved, app start). Only real
@@ -252,6 +401,10 @@ impl ProjectSyncer {
             unity_process_check: if unity_monitor.is_some() { "ok" } else { "off" }.to_string(),
             last_run: None,
             last_ok: None,
+            lock_owner: None,
+            lock_heartbeat_at: None,
+            lock_stale: false,
+            waiting_launch: false,
         };
         Ok(Self {
             engine,
@@ -268,11 +421,62 @@ impl ProjectSyncer {
             retry_at: None,
             paused: None,
             was_unity: false,
-            announced: None,
+            announced: AnnouncedNotices::new(),
+            notice_key: AnnouncedNotices::key_for(path),
             status,
+            options,
+            timing: SessionTiming::default(),
+            session: UnitySession::default(),
+            hold,
+            next_hold_check: now,
+            conflict_notice_pending: false,
+            wait: None,
+            next_peer_scan: now,
+            orphan_since: None,
             woken: false,
             fresh_probe: false,
         })
+    }
+
+    /// Replace the session lock and wait-launch intervals.
+    pub fn with_timing(mut self, timing: SessionTiming) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Share what was announced with earlier syncers of the same app.
+    pub fn with_announced(mut self, announced: AnnouncedNotices) -> Self {
+        self.announced = announced;
+        self
+    }
+
+    /// "終わったら起動" (DESIGN §10.1): look at the lock every
+    /// `wait_launch_poll`, and when the other PC let go, run the normal
+    /// launch (pull, then `editor`). `host` is the PC waited for, when known.
+    /// Cancelled by [`Self::cancel_wait_launch`], by Unity opening here, or
+    /// when the syncer goes away (stop, switch-off).
+    pub fn start_wait_launch(&mut self, editor: PathBuf, host: Option<String>, now: Instant) {
+        self.wait = Some(WaitLaunch {
+            editor,
+            host: host.unwrap_or_default(),
+            known: None,
+            next_poll: now,
+        });
+        self.show_waiting();
+    }
+
+    pub fn cancel_wait_launch(&mut self) {
+        if self.wait.take().is_some() {
+            self.status.waiting_launch = false;
+            if self.status.state == "waiting-launch" {
+                self.status.state = "idle".to_string();
+                self.status.message = "起動の待機をやめました。".to_string();
+            }
+        }
+    }
+
+    pub fn waiting_launch(&self) -> bool {
+        self.wait.is_some()
     }
 
     pub fn path(&self) -> &Path {
@@ -310,7 +514,11 @@ impl ProjectSyncer {
     /// The conflict (or pause / restore) was resolved outside `tick`.
     pub fn resolved(&mut self, now: Instant) {
         self.paused = None;
-        self.announced = None;
+        self.announced.clear_key(&self.notice_key);
+        self.conflict_notice_pending = false;
+        if self.hold.take().is_some() {
+            let _ = self.engine.clear_session_lock_lost();
+        }
         self.retry_at = None;
         self.dirty = false;
         self.last_change = None;
@@ -398,16 +606,21 @@ impl ProjectSyncer {
             self.stale_since = None;
             if self
                 .announced
-                .as_ref()
+                .get(&self.notice_key)
                 .is_some_and(|(_, key)| key == "unity-crash-suspected")
             {
-                self.announced = None;
+                self.announced.clear_key(&self.notice_key);
             }
         }
         match verdict {
             UnityVerdict::Closed => {}
             UnityVerdict::Open(evidence) => {
                 self.was_unity = true;
+                self.orphan_since = None;
+                if self.wait.is_some() {
+                    // Opened here by hand: nothing to wait for any more.
+                    self.cancel_wait_launch();
+                }
                 self.status.state = "unity-running".to_string();
                 self.status.message = match evidence {
                     UnityEvidence::Process => {
@@ -419,6 +632,7 @@ impl ProjectSyncer {
                     _ => "Unity が開いています。閉じるまで同期しません。",
                 }
                 .to_string();
+                self.unity_session(now, &mut tick);
                 return tick;
             }
             UnityVerdict::LockfileOnly => {
@@ -438,6 +652,14 @@ impl ProjectSyncer {
                     self.status.state = "unity-running".to_string();
                     self.status.message =
                         "Unity が開いています。閉じるまで同期しません。".to_string();
+                    // Treated as open until the grace ends: the session lock
+                    // is held. A suspected crash sends no heartbeat, so other
+                    // PCs see the lock grow stale.
+                    self.orphan_since = None;
+                    if self.wait.is_some() {
+                        self.cancel_wait_launch();
+                    }
+                    self.unity_session(now, &mut tick);
                 }
                 return tick;
             }
@@ -446,9 +668,33 @@ impl ProjectSyncer {
             // Unity just closed. Whatever it wrote goes out now.
             self.was_unity = false;
             self.mark_dirty(now);
+            if !self.close_session(now) {
+                return tick;
+            }
+            if self.paused.as_deref() == Some("paused-conflict") {
+                // A merge or a notice put off while Unity was open.
+                self.next_pull = now;
+            }
+        }
+        self.check_orphan_session(now);
+        if self.wait.is_some() {
+            self.poll_wait(now, &mut tick);
+            if self.wait.is_some() {
+                self.show_waiting();
+            }
+            if !tick.ran.is_empty() {
+                return tick;
+            }
+        }
+        if self.hold.is_some() && !self.check_hold(now) {
+            return tick;
         }
         let woken = std::mem::take(&mut self.woken);
-        if self.paused.is_some() {
+        if let Some(paused) = self.paused.clone() {
+            if self.status.state == "unity-running" {
+                // Unity closed; the row shows the pause again.
+                self.show_paused(&paused);
+            }
             if woken || now >= self.next_pull {
                 self.next_pull = now + self.settings.pull_interval();
                 self.recheck_pause(now, &mut tick);
@@ -476,6 +722,7 @@ impl ProjectSyncer {
             tick.ran.push("push".to_string());
             let outcome = self.engine.push();
             self.handle(outcome, now, true, &mut tick);
+            self.show_waiting();
             return tick;
         }
         if woken || now >= self.next_pull {
@@ -483,7 +730,402 @@ impl ProjectSyncer {
             let outcome = self.engine.pull();
             self.handle(outcome, now, false, &mut tick);
         }
+        self.show_waiting();
         tick
+    }
+
+    // -- Session lock while Unity is open (DESIGN §6.3) ---------------------
+
+    /// Unity is open: ask for the session lock once, then send heartbeats.
+    fn unity_session(&mut self, now: Instant, tick: &mut Tick) {
+        if !self.session.open || self.session.acquire_pending {
+            self.session.open = true;
+            self.session.acquire_pending = false;
+            if self.paused.is_some() {
+                // A paused project sends nothing; its lock is not asked for.
+                return;
+            }
+            match self.engine.acquire_session_lock() {
+                Ok(lock) => self.on_session_lock(&lock, now, tick),
+                Err(Error::Busy) => self.session.acquire_pending = true,
+                Err(err) => {
+                    self.clear_lock_owner();
+                    self.status.phase = "lock-unknown".to_string();
+                    self.status.message = format!(
+                        "Unity が開いています。ロックを確認できませんでした（{}）。閉じるまで同期しません。",
+                        redact(&err.to_string())
+                    );
+                }
+            }
+            return;
+        }
+        if self.session.held && self.session.next_heartbeat.is_some_and(|at| now >= at) {
+            match self.engine.heartbeat_session_lock() {
+                Ok(lock) if lock.state == "lost" => {
+                    self.session.held = false;
+                    self.session.lost = true;
+                    self.session.next_heartbeat = None;
+                    self.show_lost();
+                    self.announce(
+                        NoticeKind::Lock,
+                        "lock-lost",
+                        "ロックを失いました",
+                        LOST_TEXT,
+                        tick,
+                    );
+                }
+                Ok(_) => self.session.next_heartbeat = Some(now + self.timing.heartbeat),
+                Err(Error::Busy) => {}
+                Err(_) => {
+                    self.session.next_heartbeat =
+                        Some(now + self.timing.heartbeat.min(self.settings.retry()))
+                }
+            }
+        } else if self.session.lost {
+            self.show_lost();
+        } else if self.session.foreign {
+            self.status.message = foreign_open_text(self.status.lock_owner.as_deref());
+        }
+    }
+
+    fn on_session_lock(&mut self, lock: &SessionLock, now: Instant, tick: &mut Tick) {
+        match lock.state.as_str() {
+            "mine" => {
+                self.session.held = true;
+                self.session.next_heartbeat = Some(now + self.timing.heartbeat);
+                self.clear_lock_owner();
+            }
+            "locked" | "stale-suspected" => {
+                self.session.foreign = true;
+                self.show_lock_owner(lock);
+                let text = foreign_open_text(lock.owner_host.as_deref());
+                self.status.message = text.clone();
+                self.announce(
+                    NoticeKind::Lock,
+                    "session-locked",
+                    "ほかのPCが編集中です",
+                    &text,
+                    tick,
+                );
+            }
+            "off" => {}
+            _ => {
+                // Offline or unreadable: the lock is unknown, Unity is not blocked.
+                self.clear_lock_owner();
+                self.status.phase = "lock-unknown".to_string();
+                self.status.message =
+                    "Unity が開いています。ロックを確認できませんでした（サーバーに届かないか、読めません）。閉じるまで同期しません。"
+                        .to_string();
+            }
+        }
+    }
+
+    /// Unity closed. `false` when nothing may be sent automatically now.
+    fn close_session(&mut self, now: Instant) -> bool {
+        let session = std::mem::take(&mut self.session);
+        if session.lost || session.foreign {
+            // Recorded on this PC only; nothing is sent until the lock is ours.
+            let committed = self.engine.switch_off_commit();
+            self.dirty = false;
+            self.last_change = None;
+            self.status.dirty = false;
+            self.retry_at = None;
+            self.hold = Some(if session.lost {
+                LockHold::Lost
+            } else {
+                LockHold::Foreign
+            });
+            self.next_hold_check = now + self.settings.retry();
+            self.show_hold();
+            if let Err(err) = committed {
+                self.status.message = format!(
+                    "{}（このPCへの記録に失敗しました: {}）",
+                    self.status.message,
+                    redact(&err.to_string())
+                );
+            }
+            return false;
+        }
+        if session.held {
+            let nothing_to_send = !self.engine.has_unsent_changes().unwrap_or(true);
+            if self.paused.is_some() || nothing_to_send {
+                let _ = self.engine.release_session_lock();
+            } else {
+                // The push after this sends, then lets go.
+                let _ = self.engine.end_session_lock();
+            }
+        }
+        true
+    }
+
+    /// A session lock held while Unity stayed closed for `launch_grace`
+    /// (Unity never opened after a launch, or the app was restarted) goes
+    /// back to the next push, which lets go of it.
+    fn check_orphan_session(&mut self, now: Instant) {
+        if !self.engine.session_lock_held() {
+            self.orphan_since = None;
+            return;
+        }
+        let since = *self.orphan_since.get_or_insert(now);
+        if now.duration_since(since) >= self.timing.launch_grace {
+            self.orphan_since = None;
+            if self.engine.end_session_lock().unwrap_or(false) {
+                self.mark_dirty(now);
+                self.last_change = now.checked_sub(self.settings.debounce());
+            }
+        }
+    }
+
+    /// `true` when the hold is over and the normal cycle may run.
+    fn check_hold(&mut self, now: Instant) -> bool {
+        match self.hold {
+            None => true,
+            Some(LockHold::Lost) => {
+                if self.engine.session_lock_lost() {
+                    self.show_hold();
+                    return false;
+                }
+                self.end_hold(now);
+                true
+            }
+            Some(LockHold::Foreign) => {
+                if !self.woken && now < self.next_hold_check {
+                    self.show_hold();
+                    return false;
+                }
+                self.next_hold_check = now + self.settings.retry();
+                match self.engine.peek_remote_lock(None) {
+                    Ok(lock) if matches!(lock.state.as_str(), "free" | "mine" | "off") => {
+                        self.end_hold(now);
+                        true
+                    }
+                    Ok(lock) if matches!(lock.state.as_str(), "locked" | "stale-suspected") => {
+                        self.show_lock_owner(&lock);
+                        self.show_hold();
+                        false
+                    }
+                    _ => {
+                        self.show_hold();
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_hold(&mut self, now: Instant) {
+        self.hold = None;
+        self.clear_lock_owner();
+        self.announced.clear_key(&self.notice_key);
+        self.mark_dirty(now);
+        self.last_change = now.checked_sub(self.settings.debounce());
+    }
+
+    fn show_hold(&mut self) {
+        self.status.state = "locked".to_string();
+        match self.hold {
+            Some(LockHold::Lost) => {
+                self.status.phase = "lock-lost".to_string();
+                self.status.message = LOST_CLOSED_TEXT.to_string();
+            }
+            Some(LockHold::Foreign) => {
+                self.status.phase = "locked".to_string();
+                self.status.message = foreign_closed_text(self.status.lock_owner.as_deref());
+            }
+            None => {}
+        }
+    }
+
+    fn show_lost(&mut self) {
+        self.status.phase = "lock-lost".to_string();
+        self.status.message = LOST_TEXT.to_string();
+    }
+
+    fn show_lock_owner(&mut self, lock: &SessionLock) {
+        self.status.lock_owner = lock.owner_host.clone();
+        self.status.lock_heartbeat_at = lock.heartbeat_at.clone();
+        self.status.lock_stale = lock.state == "stale-suspected";
+    }
+
+    fn clear_lock_owner(&mut self) {
+        self.status.lock_owner = None;
+        self.status.lock_heartbeat_at = None;
+        self.status.lock_stale = false;
+    }
+
+    // -- "終わったら起動" (DESIGN §10.1) -------------------------------------
+
+    fn poll_wait(&mut self, now: Instant, tick: &mut Tick) {
+        if self.paused.is_some() {
+            // The launch would refuse a paused project; the pause says why.
+            self.wait = None;
+            self.status.waiting_launch = false;
+            return;
+        }
+        let Some(mut wait) = self.wait.take() else {
+            return;
+        };
+        if now < wait.next_poll {
+            self.wait = Some(wait);
+            return;
+        }
+        wait.next_poll = now + self.timing.wait_launch_poll;
+        let lock = match self.engine.peek_remote_lock(wait.known.as_deref()) {
+            Ok(lock) => lock,
+            Err(_) => {
+                self.wait = Some(wait);
+                return;
+            }
+        };
+        match lock.state.as_str() {
+            "locked" | "stale-suspected" => {
+                if let Some(host) = &lock.owner_host {
+                    wait.host = host.clone();
+                }
+                wait.known = Some(lock.oid.clone());
+                self.show_lock_owner(&lock);
+                self.wait = Some(wait);
+            }
+            "free" | "mine" | "off" => self.launch_now(wait, now, tick),
+            // `unchanged`, offline, unreadable: look again later.
+            _ => self.wait = Some(wait),
+        }
+    }
+
+    fn launch_now(&mut self, wait: WaitLaunch, now: Instant, tick: &mut Tick) {
+        tick.ran.push("launch".to_string());
+        self.status.last_run = Some(now_rfc3339());
+        let options = self
+            .options
+            .clone()
+            .unity_exe(wait.editor.clone())
+            .detach_unity(true);
+        let outcome = Engine::open(&self.path, options).and_then(|engine| engine.launch());
+        match outcome {
+            Ok(report) if report.ready_to_launch => {
+                self.status.waiting_launch = false;
+                self.clear_lock_owner();
+                self.status.phase = report.phase.clone();
+                self.status.state = "idle".to_string();
+                self.status.message =
+                    "ほかのPCの終了を確かめ、同期して Unity を起動しました。".to_string();
+                self.status.last_ok = Some(now_rfc3339());
+                self.dirty = false;
+                self.status.dirty = false;
+                self.last_change = None;
+                self.next_pull = now + self.settings.pull_interval();
+                self.orphan_since = Some(now);
+            }
+            Ok(report) if matches!(report.phase.as_str(), "locked" | "stale-suspected") => {
+                // Another PC took it first: keep waiting.
+                let mut wait = wait;
+                wait.known = None;
+                if let Some(host) = &report.lock_owner {
+                    wait.host = host.clone();
+                }
+                self.status.lock_owner = report.lock_owner.clone();
+                self.status.lock_heartbeat_at = report.lock_heartbeat_at.clone();
+                self.status.lock_stale = report.phase == "stale-suspected";
+                self.wait = Some(wait);
+            }
+            Ok(report) => {
+                self.status.waiting_launch = false;
+                let reason = crate::service::launch_reason(&report);
+                self.apply_report(&report, now, tick);
+                if self.status.state == "idle" {
+                    self.status.state = "error".to_string();
+                }
+                self.status.message = format!("Unity を起動しませんでした。{reason}");
+                let message = self.status.message.clone();
+                self.announce(
+                    NoticeKind::Error,
+                    "wait-launch",
+                    "Unity を起動できませんでした",
+                    &message,
+                    tick,
+                );
+            }
+            Err(Error::Busy) => {
+                let mut wait = wait;
+                wait.next_poll = now;
+                self.wait = Some(wait);
+            }
+            Err(err) => {
+                self.status.waiting_launch = false;
+                let text = format!(
+                    "Unity を起動しませんでした（{}）。",
+                    redact(&err.to_string())
+                );
+                self.status.state = "error".to_string();
+                self.status.message = text.clone();
+                self.announce(
+                    NoticeKind::Error,
+                    "wait-launch",
+                    "Unity を起動できませんでした",
+                    &text,
+                    tick,
+                );
+            }
+        }
+    }
+
+    fn show_waiting(&mut self) {
+        let Some(wait) = &self.wait else {
+            self.status.waiting_launch = false;
+            return;
+        };
+        self.status.waiting_launch = true;
+        self.status.state = "waiting-launch".to_string();
+        self.status.message = waiting_text(&wait.host);
+    }
+
+    // -- Conflicts --------------------------------------------------------------
+
+    /// Unity is open right now (lockfile, or a fresh look at the processes).
+    fn unity_open_now(&self) -> bool {
+        if unity_lockfile_present(&self.path) {
+            return true;
+        }
+        match &self.unity_monitor {
+            Some(monitor) => {
+                classify(false, monitor.view(Freshness::Fresh)) != UnityVerdict::Closed
+            }
+            None => self.unity_probe.as_ref().is_some_and(|probe| probe("auto")),
+        }
+    }
+
+    /// Other PCs' conflict branches, once per pull interval after a cycle
+    /// that ended synced. The first look on a PC only records what is there.
+    fn scan_peers(&mut self, now: Instant, tick: &mut Tick) {
+        if now < self.next_peer_scan {
+            return;
+        }
+        self.next_peer_scan = now + self.settings.pull_interval();
+        let Ok(scan) = self.engine.peer_conflicts() else {
+            return;
+        };
+        for peer in scan.new {
+            let message = if peer.host.is_empty() {
+                "相手の PC で競合が起き、変更は退避されています。相手の PC で解決すると、ここにも届きます。この PC では何もしなくて大丈夫です。".to_string()
+            } else {
+                format!(
+                    "相手の PC（{}）で競合が起き、変更は退避されています。相手の PC で解決すると、ここにも届きます。この PC では何もしなくて大丈夫です。",
+                    peer.host
+                )
+            };
+            tick.notices.push(SyncNotice {
+                project: self.name.clone(),
+                path: self.status.path.clone(),
+                kind: NoticeKind::PeerConflict,
+                key: peer.branch,
+                title: PEER_CONFLICT_TITLE.to_string(),
+                message,
+                at: now_rfc3339(),
+            });
+        }
+        for branch in scan.resolved {
+            tick.retract.push((self.status.path.clone(), branch));
+        }
     }
 
     fn handle(
@@ -544,14 +1186,20 @@ impl ProjectSyncer {
                 self.dirty = false;
                 self.status.dirty = false;
                 self.retry_at = None;
-                self.announced = None;
+                self.announced.clear_key(&self.notice_key);
                 self.next_pull = now + self.settings.pull_interval();
                 self.status.state = "idle".to_string();
-                self.status.message = "同期済み".to_string();
+                self.status.message = if report.auto_merged {
+                    "両方の PC の変更を自動でまとめて送りました。".to_string()
+                } else {
+                    "同期済み".to_string()
+                };
                 self.status.last_ok = Some(now_rfc3339());
+                self.clear_lock_owner();
+                self.scan_peers(now, tick);
             }
             "paused-conflict" => {
-                let text = "このPCと相手のPCの両方が変更しました。ファイルごとにどちらを採用するか選んでください。両方の内容は退避してあります。";
+                let text = CONFLICT_TEXT;
                 self.paused = Some("paused-conflict".to_string());
                 self.dirty = false;
                 self.last_change = None;
@@ -559,16 +1207,15 @@ impl ProjectSyncer {
                 self.status.state = "paused-conflict".to_string();
                 self.status.message = text.to_string();
                 self.next_pull = now + self.settings.pull_interval();
-                self.announce(
-                    NoticeKind::Conflict,
-                    "paused-conflict",
-                    "競合しました",
-                    text,
-                    tick,
-                );
+                if self.unity_open_now() {
+                    // Said after Unity closed, if the merge cannot take both sides then.
+                    self.conflict_notice_pending = true;
+                } else {
+                    self.announce_conflict(tick);
+                }
             }
             "open-unsynced" => {
-                let text = "Unity を閉じてから、復帰の操作（やり直す／この状態を記録）を選んでください。自動では commit しません。";
+                let text = OPEN_UNSYNCED_TEXT;
                 self.paused = Some("open-unsynced".to_string());
                 self.dirty = false;
                 self.last_change = None;
@@ -591,6 +1238,9 @@ impl ProjectSyncer {
             | "lock-ref-unsupported" => {
                 self.retry_at = Some(retry);
                 self.status.state = "locked".to_string();
+                self.status.lock_owner = report.lock_owner.clone();
+                self.status.lock_heartbeat_at = report.lock_heartbeat_at.clone();
+                self.status.lock_stale = report.phase == "stale-suspected";
                 let text = lock_text(&report.phase);
                 self.status.message = text.to_string();
                 self.announce(
@@ -748,11 +1398,52 @@ impl ProjectSyncer {
         );
     }
 
+    fn show_paused(&mut self, paused: &str) {
+        if paused == "open-unsynced" {
+            self.status.state = "paused-open-unsynced".to_string();
+            self.status.message = OPEN_UNSYNCED_TEXT.to_string();
+        } else {
+            self.status.state = paused.to_string();
+            self.status.message = CONFLICT_TEXT.to_string();
+        }
+    }
+
+    fn announce_conflict(&mut self, tick: &mut Tick) {
+        self.conflict_notice_pending = false;
+        self.announce(
+            NoticeKind::Conflict,
+            "paused-conflict",
+            "競合しました",
+            CONFLICT_TEXT,
+            tick,
+        );
+    }
+
     fn recheck_pause(&mut self, now: Instant, tick: &mut Tick) {
+        if self.paused.as_deref() == Some("paused-conflict") {
+            // A merge put off while Unity was open (or the lock was busy).
+            match self.engine.retry_auto_merge() {
+                Ok(Some(done)) => {
+                    self.paused = None;
+                    self.conflict_notice_pending = false;
+                    self.announced.clear_key(&self.notice_key);
+                    tick.ran.push("auto-merge".to_string());
+                    self.apply_report(&done, now, tick);
+                    return;
+                }
+                Ok(None) => {}
+                Err(Error::Busy) => return,
+                Err(_) => {}
+            }
+            if self.conflict_notice_pending && !self.unity_open_now() {
+                self.announce_conflict(tick);
+            }
+        }
         match self.engine.status() {
             Ok(report) if !matches!(report.phase.as_str(), "paused-conflict" | "open-unsynced") => {
                 self.paused = None;
-                self.announced = None;
+                self.announced.clear_key(&self.notice_key);
+                self.conflict_notice_pending = false;
                 self.dirty = false;
                 self.last_change = None;
                 self.status.dirty = false;
@@ -773,14 +1464,15 @@ impl ProjectSyncer {
         tick: &mut Tick,
     ) {
         let marker = (kind, key.to_string());
-        if self.announced.as_ref() == Some(&marker) {
+        if self.announced.get(&self.notice_key).as_ref() == Some(&marker) {
             return;
         }
-        self.announced = Some(marker);
+        self.announced.set(&self.notice_key, marker);
         tick.notices.push(SyncNotice {
             project: self.name.clone(),
             path: self.status.path.clone(),
             kind,
+            key: key.to_string(),
             title: title.to_string(),
             message: message.to_string(),
             at: now_rfc3339(),
@@ -812,7 +1504,39 @@ fn starting_status(path: &Path, process_check: &str) -> ProjectStatus {
         unity_process_check: process_check.to_string(),
         last_run: None,
         last_ok: None,
+        lock_owner: None,
+        lock_heartbeat_at: None,
+        lock_stale: false,
+        waiting_launch: false,
     }
+}
+
+const CONFLICT_TEXT: &str = "このPCと相手のPCの両方が変更しました。ファイルごとにどちらを採用するか選んでください。両方の内容は退避してあります。";
+
+const OPEN_UNSYNCED_TEXT: &str = "Unity を閉じてから、復帰の操作（やり直す／この状態を記録）を選んでください。自動では commit しません。";
+
+const LOST_TEXT: &str = "Unity を開いている間に、ロックがほかのPCに移りました（または外されました）。Unity を閉じても自動では送らず、このPCに記録だけします。";
+
+const LOST_CLOSED_TEXT: &str = "Unity を開いている間にロックを失ったため、変更はこのPCに記録だけしました（送っていません）。相手のPCの変更を確かめてから、送るかどうか選んでください。";
+
+fn foreign_open_text(host: Option<&str>) -> String {
+    format!(
+        "Unity が開いていますが、{} がロックを持っています。閉じたあとも自動では送らず、このPCに記録だけします。",
+        host.unwrap_or("ほかのPC")
+    )
+}
+
+fn foreign_closed_text(host: Option<&str>) -> String {
+    format!(
+        "{} がロックを持っていたため、変更はこのPCに記録だけしました（送っていません）。ロックが外れたら、いつもの同期で送ります。",
+        host.unwrap_or("ほかのPC")
+    )
+}
+
+/// What the row says while a launch waits for another PC.
+pub fn waiting_text(host: &str) -> String {
+    let host = if host.is_empty() { "ほかのPC" } else { host };
+    format!("{host} の終了を待っています。終わり次第、自動で同期して Unity を開きます。")
 }
 
 fn format_other_phase_message(phase: &str, raw: &str) -> String {
@@ -998,6 +1722,8 @@ impl ProjectWatcher {
 
 pub type OptionsFactory = Arc<dyn Fn(&Path) -> Result<EngineOptions> + Send + Sync>;
 pub type NoticeSink = Arc<dyn Fn(SyncNotice) + Send + Sync>;
+/// Withdraws an earlier notice: `(path, key)` of a `peer-conflict` that is over.
+pub type RetractSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Most commands the worker applies between two ticks.
 const COMMAND_BATCH: usize = 64;
@@ -1008,6 +1734,8 @@ enum Command {
     Wake(PathBuf),
     Hold(PathBuf, Sender<()>),
     Unhold(PathBuf),
+    WaitLaunch(PathBuf, PathBuf, Option<String>),
+    CancelWaitLaunch(PathBuf),
     Stop,
 }
 
@@ -1022,6 +1750,9 @@ pub struct SyncHub {
     dirty_rx: Receiver<PathBuf>,
     last_rescan: Instant,
     held: BTreeSet<PathBuf>,
+    timing: SessionTiming,
+    announced: AnnouncedNotices,
+    retract: Option<RetractSink>,
 }
 
 impl SyncHub {
@@ -1037,6 +1768,51 @@ impl SyncHub {
             dirty_rx,
             last_rescan: Instant::now(),
             held: BTreeSet::new(),
+            timing: SessionTiming::default(),
+            announced: AnnouncedNotices::new(),
+            retract: None,
+        }
+    }
+
+    /// The session lock and wait-launch intervals for every syncer.
+    pub fn with_timing(mut self, timing: SessionTiming) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// What was announced, kept by the app across hubs.
+    pub fn with_announced(mut self, announced: AnnouncedNotices) -> Self {
+        self.announced = announced;
+        self
+    }
+
+    /// Called when a `peer-conflict` notice is over.
+    pub fn with_retract(mut self, retract: RetractSink) -> Self {
+        self.retract = Some(retract);
+        self
+    }
+
+    /// [`ProjectSyncer::start_wait_launch`] for one started project.
+    /// `false` when the project is not started here.
+    pub fn start_wait_launch(
+        &mut self,
+        path: &Path,
+        editor: PathBuf,
+        host: Option<String>,
+        now: Instant,
+    ) -> bool {
+        match self.syncers.get_mut(path) {
+            Some(syncer) => {
+                syncer.start_wait_launch(editor, host, now);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn cancel_wait_launch(&mut self, path: &Path) {
+        if let Some(syncer) = self.syncers.get_mut(path) {
+            syncer.cancel_wait_launch();
         }
     }
 
@@ -1055,8 +1831,13 @@ impl SyncHub {
             if self.syncers.contains_key(path) {
                 continue;
             }
-            let started = (self.factory)(path)
-                .and_then(|options| ProjectSyncer::new(path, options, self.settings.clone(), now));
+            let started = (self.factory)(path).and_then(|options| {
+                ProjectSyncer::new(path, options, self.settings.clone(), now).map(|syncer| {
+                    syncer
+                        .with_timing(self.timing)
+                        .with_announced(self.announced.clone())
+                })
+            });
             match started {
                 Ok(syncer) => {
                     if let Ok(watcher) = ProjectWatcher::start(path, self.dirty_tx.clone()) {
@@ -1068,6 +1849,7 @@ impl SyncHub {
                     project: path.display().to_string(),
                     path: path.display().to_string(),
                     kind: NoticeKind::Error,
+                    key: "start-failed".to_string(),
                     title: "同期を開始できませんでした".to_string(),
                     message: err.to_string(),
                     at: now_rfc3339(),
@@ -1129,9 +1911,16 @@ impl SyncHub {
             }
         }
         let sink = self.sink.clone();
+        let retract = self.retract.clone();
         for syncer in self.syncers.values_mut() {
-            for notice in syncer.tick(now).notices {
+            let tick = syncer.tick(now);
+            for notice in tick.notices {
                 sink(notice);
+            }
+            if let Some(retract) = &retract {
+                for (path, key) in &tick.retract {
+                    retract(path, key);
+                }
             }
         }
     }
@@ -1187,6 +1976,18 @@ impl SyncHub {
                     }
                     Command::Unhold(path) => self.unhold(&path),
                     Command::Wake(path) => self.wake(&path),
+                    Command::WaitLaunch(path, editor, host) => {
+                        self.start_wait_launch(&path, editor, host, Instant::now());
+                        if let Ok(mut guard) = writer.lock() {
+                            *guard = self.statuses();
+                        }
+                    }
+                    Command::CancelWaitLaunch(path) => {
+                        self.cancel_wait_launch(&path);
+                        if let Ok(mut guard) = writer.lock() {
+                            *guard = self.statuses();
+                        }
+                    }
                 }
                 taken += 1;
                 if taken >= COMMAND_BATCH {
@@ -1293,6 +2094,51 @@ impl HubHandle {
             set.remove(&path);
         }
         let _ = self.tx.send(Command::Unhold(path));
+    }
+
+    /// Ask the worker to wait for the other PC's lock and then launch
+    /// ([`ProjectSyncer::start_wait_launch`]). The row shows the wait at
+    /// once. `false`, and nothing sent, for a held or unlisted project.
+    pub fn start_wait_launch(&self, path: PathBuf, editor: PathBuf, host: Option<String>) -> bool {
+        if self.held.lock().map_or(true, |set| set.contains(&path)) {
+            return false;
+        }
+        let listed = match self.shared.lock() {
+            Ok(mut guard) => match guard
+                .iter_mut()
+                .find(|status| Path::new(&status.path) == path)
+            {
+                Some(status) => {
+                    status.state = "waiting-launch".to_string();
+                    status.waiting_launch = true;
+                    status.message = waiting_text(host.as_deref().unwrap_or(""));
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        };
+        listed
+            && self
+                .tx
+                .send(Command::WaitLaunch(path, editor, host))
+                .is_ok()
+    }
+
+    pub fn cancel_wait_launch(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.shared.lock() {
+            if let Some(status) = guard
+                .iter_mut()
+                .find(|status| Path::new(&status.path) == path)
+            {
+                if status.waiting_launch {
+                    status.waiting_launch = false;
+                    status.state = "idle".to_string();
+                    status.message = "起動の待機をやめました。".to_string();
+                }
+            }
+        }
+        let _ = self.tx.send(Command::CancelWaitLaunch(path));
     }
 
     pub fn statuses(&self) -> Vec<ProjectStatus> {

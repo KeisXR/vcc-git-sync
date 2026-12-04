@@ -18,7 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use vcc_git_sync::autosync::{AutoSettings, NoticeKind, ProjectSyncer, SyncHub, SyncNotice, Tick};
+use vcc_git_sync::autosync::{
+    AnnouncedNotices, AutoSettings, NoticeKind, ProjectSyncer, SessionTiming, SyncHub, SyncNotice,
+    Tick,
+};
 use vcc_git_sync::conflict::{self, Choice, Take};
 use vcc_git_sync::engine::{Engine, EngineOptions};
 use vcc_git_sync::git_ops::{init_repository, LockIdentity, Repo};
@@ -405,34 +408,6 @@ fn a_pull_waits_while_changes_wait_for_their_push() {
     assert!(tick.notices.is_empty(), "{tick:?}");
     assert_eq!(b.status().phase, "synced", "{:?}", b.status());
     assert!(w.b.join("Assets").join("one.txt").exists());
-}
-
-#[test]
-fn edits_on_both_pcs_never_merge_by_themselves() {
-    // Different files on each side are still a divergence. The engine does not
-    // merge on its own (DESIGN §0 I-5); the conflict screen takes both with
-    // one click. Nothing is lost and nothing is sent in the meantime.
-    let w = World::new();
-    let t0 = Instant::now();
-    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
-    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0);
-    settle(&mut a, t0, 11);
-    settle(&mut b, t0, 11);
-    put(&w.a, "one.txt", "1\n");
-    a.mark_dirty(at(t0, 12));
-    assert_eq!(a.tick(at(t0, 23)).ran, vec!["push"]);
-    put(&w.b, "two.txt", "2\n");
-    b.mark_dirty(at(t0, 24));
-    let hit = b.tick(at(t0, 35));
-    assert_eq!(kinds(&hit), vec![NoticeKind::Conflict], "{hit:?}");
-    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
-    assert!(w.b.join("Assets").join("two.txt").exists());
-    let view = conflict::view(&w.engine(&w.b, ID_B, "pc-b")).unwrap();
-    assert_eq!(view.conflict_count, 0, "{view:?}");
-    let applied = conflict::apply(&w.engine(&w.b, ID_B, "pc-b"), &[]).unwrap();
-    assert!(applied.pushed, "{applied:?}");
-    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
-    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
 }
 
 #[test]
@@ -1407,4 +1382,847 @@ fn wakes_queued_during_a_cycle_give_one_cycle_not_one_each() {
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(ticks.load(Ordering::SeqCst), 3);
     handle.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Session lock, safe auto-merge, peer conflicts, wait-launch (2026-12-04)
+
+fn unity_stub(dir: &Path) -> PathBuf {
+    let path = dir.join(if cfg!(windows) {
+        "unity.cmd"
+    } else {
+        "unity.sh"
+    });
+    if cfg!(windows) {
+        fs::write(
+            &path,
+            "@echo off\r\necho %*> \"%~dp0launched.txt\"\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+    } else {
+        fs::write(
+            &path,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/launched.txt\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    path
+}
+
+fn open_unity(dir: &Path) {
+    fs::create_dir_all(dir.join("Temp")).unwrap();
+    fs::write(dir.join("Temp").join("UnityLockfile"), "").unwrap();
+}
+
+fn close_unity(dir: &Path) {
+    fs::remove_file(dir.join("Temp").join("UnityLockfile")).unwrap();
+}
+
+/// Heartbeat every 30 s, look at a waited-for lock every 5 s, and end an
+/// orphaned session lock after 40 s.
+fn timing() -> SessionTiming {
+    SessionTiming {
+        heartbeat: Duration::from_secs(30),
+        wait_launch_poll: Duration::from_secs(5),
+        launch_grace: Duration::from_secs(40),
+    }
+}
+
+/// The host written in the lock body on the server.
+fn lock_host(bare: &Path) -> Option<String> {
+    // The lock body is the lock commit's message.
+    let output = git(
+        bare,
+        &["log", "-1", "--format=%B", "refs/vcc-git-sync/lock"],
+    );
+    if !output.status.success() {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    body.get("host")
+        .and_then(|h| h.as_str())
+        .map(str::to_string)
+}
+
+fn conflict_branches(bare: &Path) -> Vec<String> {
+    git_ok(
+        bare,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/vcc-git-sync/conflict/",
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
+#[test]
+fn edits_on_different_files_merge_by_themselves_after_a_backup() {
+    // DESIGN §0 I-5 (2026-12-04): different files on each side are merged
+    // without asking, but only after this PC's side is on a conflict branch
+    // on the server, and without force.
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0);
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+    put(&w.a, "one.txt", "1\n");
+    a.mark_dirty(at(t0, 12));
+    assert_eq!(a.tick(at(t0, 23)).ran, vec!["push"]);
+    let a_tip = git_ok(&w.bare, &["rev-parse", "refs/heads/main"]);
+    put(&w.b, "two.txt", "2\n");
+    b.mark_dirty(at(t0, 24));
+    let hit = b.tick(at(t0, 35));
+    assert!(hit.notices.is_empty(), "no notice for a merge: {hit:?}");
+    assert_eq!(b.status().state, "idle", "{:?}", b.status());
+    assert!(
+        b.status().message.contains("自動でまとめ"),
+        "{:?}",
+        b.status()
+    );
+    assert!(!b.is_paused());
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+    // The backup went first, and it is kept.
+    let branches = conflict_branches(&w.bare);
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    assert!(
+        branches[0].starts_with("vcc-git-sync/conflict/bbbbbbbb/"),
+        "{branches:?}"
+    );
+    let parents = git_ok(&w.bare, &["log", "-1", "--format=%P", "refs/heads/main"]);
+    let parents: Vec<&str> = parents.split_whitespace().collect();
+    assert_eq!(parents.len(), 2, "{parents:?}");
+    assert_eq!(parents[0], a_tip, "the other PC's tip is the first parent");
+    assert_eq!(
+        parents[1],
+        git_ok(
+            &w.bare,
+            &["rev-parse", &format!("refs/heads/{}", branches[0])]
+        ),
+        "this PC's backed-up tip is the second parent"
+    );
+    assert!(remote_lock(&w.url).is_none(), "the lock is let go");
+    let engine = w.engine(&w.b, ID_B, "pc-b");
+    assert_eq!(engine.status().unwrap().phase, "synced");
+    let history = engine.history(0, 3).unwrap();
+    assert_eq!(history.entries[0].kind, "auto-merge", "{history:?}");
+    assert!(history.entries[0].auto_merged);
+    assert_eq!(history.entries[0].host, "pc-b");
+    // PC-A takes it. B's branch is already in `main`: nothing to say.
+    let pulled = a.tick(at(t0, 90));
+    assert_eq!(pulled.ran, vec!["pull"], "{pulled:?}");
+    assert!(pulled.notices.is_empty(), "{pulled:?}");
+    assert!(w.a.join("Assets").join("two.txt").exists());
+}
+
+#[test]
+fn edits_that_break_a_merge_rule_still_pause_with_both_sides_kept() {
+    // Each case: PC-A sends first, PC-B's push must stop as a conflict.
+    let guid = "0123456789abcdef0123456789abcdef";
+    type Edit = fn(&Path, &str);
+    let cases: Vec<(&str, Edit, Edit)> = vec![
+        (
+            "同じファイル",
+            |dir, _| fs::write(dir.join("Assets/note.txt"), "A\n").unwrap(),
+            |dir, _| fs::write(dir.join("Assets/note.txt"), "B, longer\n").unwrap(),
+        ),
+        (
+            ".meta",
+            |dir, _| fs::write(dir.join("Assets/note.txt"), "A\n").unwrap(),
+            |dir, _| fs::write(dir.join("Assets/note.txt.meta"), "guid: other\n").unwrap(),
+        ),
+        (
+            "GUID",
+            |dir, guid| {
+                fs::write(dir.join("Assets/a.txt"), "a\n").unwrap();
+                fs::write(dir.join("Assets/a.txt.meta"), format!("guid: {guid}\n")).unwrap();
+            },
+            |dir, guid| {
+                fs::write(dir.join("Assets/b.txt"), "b\n").unwrap();
+                fs::write(dir.join("Assets/b.txt.meta"), format!("guid: {guid}\n")).unwrap();
+            },
+        ),
+        (
+            "大文字と小文字",
+            |dir, _| put(dir, "Foo.txt", "a\n"),
+            |dir, _| put(dir, "foo.txt", "b\n"),
+        ),
+        (
+            // Outside Assets, where no .meta is involved.
+            "ファイルとフォルダ",
+            |dir, _| fs::write(dir.join("Thing"), "a file\n").unwrap(),
+            |dir, _| {
+                fs::create_dir_all(dir.join("Thing")).unwrap();
+                fs::write(dir.join("Thing/inner.txt"), "b\n").unwrap();
+            },
+        ),
+    ];
+    for (needle, edit_a, edit_b) in cases {
+        let w = World::new();
+        edit_a(&w.a, guid);
+        let sent = w.engine(&w.a, ID_A, "pc-a").push().unwrap();
+        assert_eq!(sent.phase, "synced", "{needle}: {sent:?}");
+        let a_tip = git_ok(&w.bare, &["rev-parse", "refs/heads/main"]);
+        edit_b(&w.b, guid);
+        let report = w.engine(&w.b, ID_B, "pc-b").push().unwrap();
+        assert_eq!(report.phase, "paused-conflict", "{needle}: {report:?}");
+        assert!(!report.auto_merged, "{needle}");
+        let text = report.messages.join("\n");
+        assert!(
+            text.contains("自動ではまとめませんでした"),
+            "{needle}: {text}"
+        );
+        assert!(text.contains(needle), "{needle}: {text}");
+        assert_eq!(
+            git_ok(&w.bare, &["rev-parse", "refs/heads/main"]),
+            a_tip,
+            "{needle}: main is untouched"
+        );
+        assert_eq!(conflict_branches(&w.bare).len(), 1, "{needle}");
+        assert!(remote_lock(&w.url).is_none(), "{needle}");
+    }
+}
+
+#[test]
+fn a_folder_removed_on_one_pc_and_filled_on_the_other_is_not_merged() {
+    let w = World::new();
+    fs::create_dir_all(w.a.join("Assets/Sub")).unwrap();
+    fs::write(w.a.join("Assets/Sub.meta"), "guid: sub\n").unwrap();
+    fs::write(w.a.join("Assets/Sub/x.txt"), "x\n").unwrap();
+    fs::write(w.a.join("Assets/Sub/x.txt.meta"), "guid: x\n").unwrap();
+    assert_eq!(w.engine(&w.a, ID_A, "pc-a").push().unwrap().phase, "synced");
+    assert_eq!(w.engine(&w.b, ID_B, "pc-b").pull().unwrap().phase, "synced");
+    // A removes the folder's contents (the folder .meta stays); B adds a file in it.
+    fs::remove_file(w.a.join("Assets/Sub/x.txt")).unwrap();
+    fs::remove_file(w.a.join("Assets/Sub/x.txt.meta")).unwrap();
+    assert_eq!(w.engine(&w.a, ID_A, "pc-a").push().unwrap().phase, "synced");
+    fs::write(w.b.join("Assets/Sub/y.txt"), "y\n").unwrap();
+    fs::write(w.b.join("Assets/Sub/y.txt.meta"), "guid: y\n").unwrap();
+    let report = w.engine(&w.b, ID_B, "pc-b").push().unwrap();
+    assert_eq!(report.phase, "paused-conflict", "{report:?}");
+    assert!(
+        report.messages.join("\n").contains("消したフォルダ"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn no_merge_happens_until_the_backup_is_on_the_server() {
+    let w = World::new();
+    // The server refuses conflict branches for a while.
+    let hook = w.bare.join("hooks").join("pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n    refs/heads/vcc-git-sync/conflict/*) echo refused >&2; exit 1;;\n  esac\ndone\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    put(&w.a, "one.txt", "1\n");
+    assert_eq!(w.engine(&w.a, ID_A, "pc-a").push().unwrap().phase, "synced");
+    let a_tip = git_ok(&w.bare, &["rev-parse", "refs/heads/main"]);
+    put(&w.b, "two.txt", "2\n");
+    let b = w.engine(&w.b, ID_B, "pc-b");
+    let report = b.push().unwrap();
+    assert_eq!(report.phase, "paused-conflict", "{report:?}");
+    assert!(!report.conflict_pushed, "{report:?}");
+    assert!(
+        report
+            .messages
+            .join("\n")
+            .contains("退避ブランチをまだサーバーに送れていない"),
+        "{report:?}"
+    );
+    assert_eq!(git_ok(&w.bare, &["rev-parse", "refs/heads/main"]), a_tip);
+    assert!(conflict_branches(&w.bare).is_empty());
+    // Still refused: the retry changes nothing.
+    assert!(b.retry_auto_merge().unwrap().is_none());
+    assert_eq!(git_ok(&w.bare, &["rev-parse", "refs/heads/main"]), a_tip);
+    // The server takes it again: the backup goes first, then the merge.
+    fs::remove_file(&hook).unwrap();
+    let done = b.retry_auto_merge().unwrap().expect("merged");
+    assert_eq!(done.phase, "synced", "{done:?}");
+    assert!(done.auto_merged, "{done:?}");
+    assert_eq!(conflict_branches(&w.bare).len(), 1);
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
+    // Nothing waits any more.
+    assert!(b.retry_auto_merge().unwrap().is_none());
+}
+
+/// A probe that says "Unity is open" from the moment the engine asks
+/// before an auto-merge, until `close` is called.
+struct OpensAtMerge {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl OpensAtMerge {
+    fn new() -> Self {
+        Self {
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn probe(&self) -> vcc_git_sync::git_ops::UnityProbe {
+        let (armed, open) = (self.armed.clone(), self.open.clone());
+        Arc::new(move |step: &str| match step {
+            "auto-merge" if armed.load(Ordering::SeqCst) => {
+                open.store(true, Ordering::SeqCst);
+                true
+            }
+            "auto" | "auto-merge" => open.load(Ordering::SeqCst),
+            _ => false,
+        })
+    }
+
+    fn close(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+        self.open.store(false, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_conflict_found_while_unity_is_open_merges_quietly_after_it_closes() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let unity = OpensAtMerge::new();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = ProjectSyncer::new(
+        &w.b,
+        w.options(ID_B, "pc-b").unity_probe(unity.probe()),
+        settings(),
+        t0,
+    )
+    .unwrap();
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+    put(&w.a, "one.txt", "1\n");
+    a.mark_dirty(at(t0, 12));
+    assert_eq!(a.tick(at(t0, 23)).ran, vec!["push"]);
+    put(&w.b, "two.txt", "2\n");
+    b.mark_dirty(at(t0, 24));
+    // Unity opens just as the merge would run: no merge, and no notice yet.
+    let held = b.tick(at(t0, 35));
+    assert_eq!(held.ran, vec!["push"], "{held:?}");
+    assert!(held.notices.is_empty(), "{held:?}");
+    assert_eq!(b.status().state, "paused-conflict");
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+    let quiet = b.tick(at(t0, 200));
+    assert!(quiet.notices.is_empty(), "{quiet:?}");
+    assert!(quiet.ran.is_empty(), "{quiet:?}");
+    // Unity closes: the merge runs, still without a notice.
+    unity.close();
+    let merged = b.tick(at(t0, 210));
+    assert!(merged.notices.is_empty(), "{merged:?}");
+    assert!(merged.ran.contains(&"auto-merge".to_string()), "{merged:?}");
+    assert_eq!(b.status().state, "idle", "{:?}", b.status());
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
+}
+
+#[test]
+fn a_conflict_found_while_unity_is_open_is_announced_once_after_it_closes() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let unity = OpensAtMerge::new();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = ProjectSyncer::new(
+        &w.b,
+        w.options(ID_B, "pc-b").unity_probe(unity.probe()),
+        settings(),
+        t0,
+    )
+    .unwrap();
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+    fs::write(w.a.join("Assets/note.txt"), "A\n").unwrap();
+    a.mark_dirty(at(t0, 12));
+    assert_eq!(a.tick(at(t0, 23)).ran, vec!["push"]);
+    fs::write(w.b.join("Assets/note.txt"), "B, longer\n").unwrap();
+    b.mark_dirty(at(t0, 24));
+    let held = b.tick(at(t0, 35));
+    assert!(held.notices.is_empty(), "{held:?}");
+    assert!(b.tick(at(t0, 300)).notices.is_empty());
+    unity.close();
+    let told = b.tick(at(t0, 310));
+    assert_eq!(kinds(&told), vec![NoticeKind::Conflict], "{told:?}");
+    assert_eq!(b.status().state, "paused-conflict");
+    // Once.
+    for secs in [400, 500, 600] {
+        assert!(b.tick(at(t0, secs)).notices.is_empty());
+    }
+}
+
+#[test]
+fn another_pcs_conflict_branch_is_announced_once_and_withdrawn_when_it_is_resolved() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0);
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+    // B makes a conflict that cannot be merged (both changed note.txt).
+    fs::write(w.a.join("Assets/note.txt"), "A\n").unwrap();
+    a.mark_dirty(at(t0, 12));
+    assert_eq!(a.tick(at(t0, 23)).ran, vec!["push"]);
+    fs::write(w.b.join("Assets/note.txt"), "B, longer\n").unwrap();
+    b.mark_dirty(at(t0, 24));
+    assert_eq!(kinds(&b.tick(at(t0, 35))), vec![NoticeKind::Conflict]);
+    let branch = conflict_branches(&w.bare).pop().unwrap();
+    // A's next pull sees B's branch: told once, not paused.
+    let seen = a.tick(at(t0, 90));
+    assert_eq!(kinds(&seen), vec![NoticeKind::PeerConflict], "{seen:?}");
+    let notice = &seen.notices[0];
+    assert_eq!(notice.key, branch);
+    assert_eq!(notice.title, "相手の PC で競合が起きました");
+    assert!(
+        notice.message.contains("相手の PC（pc-b）で競合が起き"),
+        "{notice:?}"
+    );
+    assert!(notice.message.contains("何もしなくて大丈夫"), "{notice:?}");
+    assert!(!a.is_paused());
+    assert_eq!(a.status().state, "idle");
+    let json = serde_json::to_value(notice).unwrap();
+    assert_eq!(json["kind"], "peer-conflict");
+    assert_eq!(json["key"], branch.as_str());
+    // Not again.
+    let again = a.tick(at(t0, 160));
+    assert!(again.notices.is_empty(), "{again:?}");
+    assert!(again.retract.is_empty(), "{again:?}");
+    // B resolves it: A's notice is withdrawn on its next look.
+    let applied = conflict::apply(
+        &w.engine(&w.b, ID_B, "pc-b"),
+        &[Choice {
+            path: "Assets/note.txt".to_string(),
+            take: Take::Local,
+        }],
+    )
+    .unwrap();
+    assert!(applied.pushed, "{applied:?}");
+    b.resolved(at(t0, 170));
+    let over = a.tick(at(t0, 230));
+    assert!(over.notices.is_empty(), "{over:?}");
+    assert_eq!(
+        over.retract,
+        vec![(a.status().path.clone(), branch.clone())]
+    );
+    // B never announces its own branch.
+    let own = b.tick(at(t0, 171));
+    assert!(
+        own.notices
+            .iter()
+            .all(|n| n.kind != NoticeKind::PeerConflict),
+        "{own:?}"
+    );
+}
+
+#[test]
+fn the_first_look_at_peer_conflicts_only_records_what_is_there() {
+    let w = World::new();
+    fs::write(w.a.join("Assets/note.txt"), "A\n").unwrap();
+    assert_eq!(w.engine(&w.a, ID_A, "pc-a").push().unwrap().phase, "synced");
+    fs::write(w.b.join("Assets/note.txt"), "B, longer\n").unwrap();
+    assert_eq!(
+        w.engine(&w.b, ID_B, "pc-b").push().unwrap().phase,
+        "paused-conflict"
+    );
+    // A has never looked: B's branch is recorded quietly.
+    let engine = w.engine(&w.a, ID_A, "pc-a");
+    let first = engine.peer_conflicts().unwrap();
+    assert!(first.baseline, "{first:?}");
+    assert!(first.new.is_empty(), "{first:?}");
+    let second = engine.peer_conflicts().unwrap();
+    assert!(!second.baseline && second.new.is_empty(), "{second:?}");
+    assert!(w
+        .a
+        .join(".git")
+        .join("vcc-git-sync")
+        .join("seen_peer_conflicts.json")
+        .exists());
+    // B's own scan never lists its own branch.
+    let own = w.engine(&w.b, ID_B, "pc-b");
+    own.peer_conflicts().unwrap();
+    put(&w.a, "later.txt", "l\n");
+    let _ = w.engine(&w.a, ID_A, "pc-a").push().unwrap();
+    assert!(own.peer_conflicts().unwrap().new.is_empty());
+}
+
+#[test]
+fn notices_are_not_repeated_by_a_new_syncer_that_shares_the_store() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let store = AnnouncedNotices::new();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0);
+    settle(&mut a, t0, 11);
+    fs::write(w.a.join("Assets/note.txt"), "A\n").unwrap();
+    a.mark_dirty(at(t0, 12));
+    assert_eq!(a.tick(at(t0, 23)).ran, vec!["push"]);
+    fs::write(w.b.join("Assets/note.txt"), "B, longer\n").unwrap();
+    let mut b1 = w
+        .syncer(&w.b, ID_B, "pc-b", t0)
+        .with_announced(store.clone());
+    let first = b1.tick(at(t0, 30));
+    assert_eq!(kinds(&first), vec![NoticeKind::Conflict], "{first:?}");
+    drop(b1);
+    // The hub restarted (settings saved): same store, no second notice.
+    let mut b2 = w
+        .syncer(&w.b, ID_B, "pc-b", t0)
+        .with_announced(store.clone());
+    let restarted = b2.tick(at(t0, 31));
+    assert_eq!(b2.status().state, "paused-conflict", "{:?}", b2.status());
+    assert!(restarted.notices.is_empty(), "{restarted:?}");
+    assert_eq!(
+        store.last(&w.b),
+        Some((NoticeKind::Conflict, "paused-conflict".to_string()))
+    );
+    // A new app (a new store) says it once again.
+    let mut b3 = w
+        .syncer(&w.b, ID_B, "pc-b", t0)
+        .with_announced(AnnouncedNotices::new());
+    assert_eq!(kinds(&b3.tick(at(t0, 32))), vec![NoticeKind::Conflict]);
+    // Resolving forgets it, so the next conflict is told again.
+    b2.resolved(at(t0, 40));
+    assert_eq!(store.last(&w.b), None);
+}
+
+#[test]
+fn unity_holds_the_session_lock_with_heartbeats_and_lets_go_when_it_closes() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    assert!(remote_lock(&w.url).is_none());
+    open_unity(&w.b);
+    let opened = b.tick(at(t0, 20));
+    assert!(
+        opened.ran.is_empty() && opened.notices.is_empty(),
+        "{opened:?}"
+    );
+    let first = remote_lock(&w.url).expect("session lock");
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-b"));
+    assert!(w.engine(&w.b, ID_B, "pc-b").session_lock_held());
+    // Before the interval nothing is sent; after it, a heartbeat.
+    b.tick(at(t0, 40));
+    assert_eq!(remote_lock(&w.url).as_deref(), Some(first.as_str()));
+    b.tick(at(t0, 51));
+    let second = remote_lock(&w.url).expect("still held");
+    assert_ne!(second, first, "the heartbeat writes a new lock commit");
+    // Closed without any change: the lock is let go at once.
+    close_unity(&w.b);
+    b.tick(at(t0, 60));
+    assert!(remote_lock(&w.url).is_none(), "released on close");
+    assert!(!w.engine(&w.b, ID_B, "pc-b").session_lock_held());
+}
+
+#[test]
+fn work_done_in_unity_is_sent_after_it_closes_and_then_the_lock_is_let_go() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    open_unity(&w.b);
+    b.tick(at(t0, 20));
+    put(&w.b, "made-in-unity.txt", "u\n");
+    b.mark_dirty(at(t0, 25));
+    b.tick(at(t0, 30));
+    close_unity(&w.b);
+    b.tick(at(t0, 40));
+    // Kept until the push after the quiet time.
+    assert!(remote_lock(&w.url).is_some());
+    let sent = b.tick(at(t0, 51));
+    assert_eq!(sent.ran, vec!["push"], "{sent:?}");
+    assert!(bare_has(
+        &w.bare,
+        "refs/heads/main:Assets/made-in-unity.txt"
+    ));
+    assert!(remote_lock(&w.url).is_none(), "released after the push");
+}
+
+#[test]
+fn unity_opened_while_another_pc_holds_the_lock_records_locally_and_waits() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut a = w.syncer(&w.a, ID_A, "pc-a", t0).with_timing(timing());
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut a, t0, 11);
+    settle(&mut b, t0, 11);
+    open_unity(&w.a);
+    a.tick(at(t0, 12));
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-a"));
+    open_unity(&w.b);
+    let opened = b.tick(at(t0, 13));
+    assert_eq!(kinds(&opened), vec![NoticeKind::Lock], "{opened:?}");
+    assert_eq!(b.status().lock_owner.as_deref(), Some("pc-a"));
+    assert!(b.status().lock_heartbeat_at.is_some());
+    assert!(!b.status().lock_stale);
+    assert!(
+        b.status().message.contains("pc-a がロックを持っています"),
+        "{:?}",
+        b.status()
+    );
+    put(&w.b, "b-work.txt", "b\n");
+    let main_before = git_ok(&w.bare, &["rev-parse", "refs/heads/main"]);
+    let head_before = git_ok(&w.b, &["rev-parse", "HEAD"]);
+    close_unity(&w.b);
+    let closed = b.tick(at(t0, 20));
+    assert!(closed.ran.is_empty(), "nothing is sent: {closed:?}");
+    assert_eq!(b.status().state, "locked");
+    assert!(
+        b.status().message.contains("記録だけしました"),
+        "{:?}",
+        b.status()
+    );
+    assert_ne!(
+        git_ok(&w.b, &["rev-parse", "HEAD"]),
+        head_before,
+        "committed here"
+    );
+    assert_eq!(git_ok(&w.b, &["status", "--porcelain=v1"]), "");
+    // Still held by A: later ticks send nothing.
+    for secs in [40, 60, 90] {
+        assert!(b.tick(at(t0, secs)).ran.is_empty());
+    }
+    assert_eq!(
+        git_ok(&w.bare, &["rev-parse", "refs/heads/main"]),
+        main_before
+    );
+    // A closes and lets go; B sends on its own afterwards.
+    close_unity(&w.a);
+    a.tick(at(t0, 95));
+    assert!(remote_lock(&w.url).is_none());
+    let resumed = b.tick(at(t0, 121));
+    assert_eq!(resumed.ran, vec!["push"], "{resumed:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/b-work.txt"));
+}
+
+#[test]
+fn a_lost_session_lock_keeps_the_work_local_until_the_user_says_so() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    open_unity(&w.b);
+    b.tick(at(t0, 12));
+    let held = remote_lock(&w.url).unwrap();
+    // A live lock cannot be taken over.
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    let err = a.takeover_stale_lock(&held).unwrap_err().to_string();
+    assert!(err.contains("まだ応答があります"), "{err}");
+    // PC-A takes it over as stale (every lock is stale for it), by its oid.
+    let eager = Engine::open(&w.a, w.options(ID_A, "pc-a").stale_after_ms(-1)).unwrap();
+    assert!(eager
+        .takeover_stale_lock("0123456789abcdef0123456789abcdef01234567")
+        .is_err());
+    let taken = eager.takeover_stale_lock(&held).unwrap();
+    assert_eq!(taken.state, "mine");
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-a"));
+    // B's next heartbeat finds out.
+    let lost = b.tick(at(t0, 43));
+    assert_eq!(kinds(&lost), vec![NoticeKind::Lock], "{lost:?}");
+    assert_eq!(lost.notices[0].key, "lock-lost");
+    put(&w.b, "while-lost.txt", "l\n");
+    close_unity(&w.b);
+    let closed = b.tick(at(t0, 50));
+    assert!(closed.ran.is_empty(), "{closed:?}");
+    assert_eq!(b.status().phase, "lock-lost");
+    assert_eq!(
+        git_ok(&w.b, &["status", "--porcelain=v1"]),
+        "",
+        "committed locally"
+    );
+    assert!(!bare_has(&w.bare, "refs/heads/main:Assets/while-lost.txt"));
+    for secs in [120, 300] {
+        assert!(b.tick(at(t0, secs)).ran.is_empty());
+    }
+    // A new syncer (app restart) still waits.
+    let mut again = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    assert!(again.tick(at(t0, 400)).ran.is_empty());
+    assert_eq!(again.status().phase, "lock-lost");
+    // The user acknowledges; A lets go; B sends.
+    eager.release_session_lock().unwrap();
+    w.engine(&w.b, ID_B, "pc-b")
+        .clear_session_lock_lost()
+        .unwrap();
+    again.resolved(at(t0, 410));
+    let sent = again.tick(at(t0, 411));
+    assert!(sent.ran.contains(&"push".to_string()), "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/while-lost.txt"));
+}
+
+#[test]
+fn unity_opened_offline_is_not_blocked_and_syncs_after_it_closes() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    let away = w.tmp.path.join("remote-away.git");
+    fs::rename(&w.bare, &away).unwrap();
+    open_unity(&w.b);
+    let opened = b.tick(at(t0, 12));
+    assert!(opened.notices.is_empty(), "{opened:?}");
+    assert_eq!(b.status().state, "unity-running");
+    assert_eq!(b.status().phase, "lock-unknown");
+    assert!(b.status().lock_owner.is_none());
+    put(&w.b, "offline.txt", "o\n");
+    fs::rename(&away, &w.bare).unwrap();
+    close_unity(&w.b);
+    b.tick(at(t0, 20));
+    let sent = b.tick(at(t0, 31));
+    assert_eq!(sent.ran, vec!["push"], "{sent:?}");
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/offline.txt"));
+    assert!(remote_lock(&w.url).is_none());
+}
+
+#[test]
+fn launch_takes_the_lock_before_the_pull_and_keeps_it_only_for_a_started_editor() {
+    let w = World::new();
+    let stub = unity_stub(&w.tmp.path);
+    // Another PC holds the session lock: nothing is pulled, the owner is said.
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    put(&w.a, "behind.txt", "x\n");
+    assert!(a.push().unwrap().pushed);
+    assert!(remote_lock(&w.url).is_some(), "a push keeps a session lock");
+    let launcher = |w: &World, exe: &Path| {
+        Engine::open(
+            &w.b,
+            w.options(ID_B, "pc-b").unity_exe(exe).detach_unity(true),
+        )
+        .unwrap()
+    };
+    let blocked = launcher(&w, &stub).launch().unwrap();
+    assert!(!blocked.ready_to_launch, "{blocked:?}");
+    assert_eq!(blocked.phase, "locked", "{blocked:?}");
+    assert_eq!(blocked.lock_owner.as_deref(), Some("pc-a"));
+    assert!(blocked.lock_heartbeat_at.is_some());
+    assert!(
+        !w.b.join("Assets/behind.txt").exists(),
+        "no pull under another PC's lock"
+    );
+    assert!(!w.tmp.path.join("launched.txt").exists());
+    a.release_session_lock().unwrap();
+    assert!(remote_lock(&w.url).is_none());
+    // A launch whose editor cannot start lets go of the lock it took.
+    let missing = w.tmp.path.join("no-such-unity.exe");
+    let failed = launcher(&w, &missing).launch();
+    assert!(
+        failed.as_ref().map(|r| !r.ready_to_launch).unwrap_or(true),
+        "{failed:?}"
+    );
+    assert!(
+        remote_lock(&w.url).is_none(),
+        "released after a failed launch"
+    );
+    assert!(!w.engine(&w.b, ID_B, "pc-b").session_lock_held());
+    // A started, detached editor keeps it for the session.
+    let started = launcher(&w, &stub).launch().unwrap();
+    assert!(started.ready_to_launch, "{started:?}");
+    assert!(w.b.join("Assets/behind.txt").exists());
+    assert!(w.tmp.path.join("launched.txt").exists());
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-b"));
+    assert!(w.engine(&w.b, ID_B, "pc-b").session_lock_held());
+}
+
+#[test]
+fn a_session_lock_whose_unity_never_opened_goes_back_after_the_grace() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    let engine = w.engine(&w.b, ID_B, "pc-b");
+    assert_eq!(engine.acquire_session_lock().unwrap().state, "mine");
+    assert!(b.tick(at(t0, 20)).ran.is_empty());
+    assert!(remote_lock(&w.url).is_some());
+    b.tick(at(t0, 50));
+    assert!(remote_lock(&w.url).is_some(), "within the grace");
+    // After the grace the session ends and the next push lets go.
+    let tick = b.tick(at(t0, 61));
+    assert!(tick.ran.contains(&"push".to_string()), "{tick:?}");
+    assert!(remote_lock(&w.url).is_none());
+    assert!(!engine.session_lock_held());
+}
+
+#[test]
+fn a_launch_can_wait_for_the_other_pc_and_starts_when_it_lets_go() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let stub = unity_stub(&w.tmp.path);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    b.start_wait_launch(stub.clone(), None, at(t0, 20));
+    assert!(b.waiting_launch());
+    let first = b.tick(at(t0, 20));
+    assert!(first.ran.is_empty(), "{first:?}");
+    let status = b.status().clone();
+    assert_eq!(status.state, "waiting-launch");
+    assert!(status.waiting_launch);
+    assert_eq!(
+        status.message,
+        "pc-a の終了を待っています。終わり次第、自動で同期して Unity を開きます。"
+    );
+    assert_eq!(status.lock_owner.as_deref(), Some("pc-a"));
+    // Not looked at again before the interval; still waiting after it.
+    assert!(b.tick(at(t0, 22)).ran.is_empty());
+    assert!(b.tick(at(t0, 26)).ran.is_empty());
+    assert_eq!(b.status().state, "waiting-launch");
+    assert!(!w.tmp.path.join("launched.txt").exists());
+    // A lets go; the next look launches.
+    put(&w.a, "from-a.txt", "a\n");
+    assert!(a.push().unwrap().pushed);
+    a.release_session_lock().unwrap();
+    let launched = b.tick(at(t0, 31));
+    assert_eq!(launched.ran, vec!["launch"], "{launched:?}");
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    assert!(w.tmp.path.join("launched.txt").exists());
+    assert!(
+        w.b.join("Assets/from-a.txt").exists(),
+        "synced before the editor"
+    );
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-b"));
+}
+
+#[test]
+fn waiting_for_a_launch_ends_on_cancel_or_when_unity_opens_here() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let stub = unity_stub(&w.tmp.path);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    b.start_wait_launch(stub.clone(), Some("pc-a".to_string()), at(t0, 20));
+    b.tick(at(t0, 20));
+    b.cancel_wait_launch();
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    assert_ne!(b.status().state, "waiting-launch");
+    // Unity opened by hand ends the wait too.
+    b.start_wait_launch(stub, None, at(t0, 30));
+    open_unity(&w.b);
+    b.tick(at(t0, 31));
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    close_unity(&w.b);
+    a.release_session_lock().unwrap();
+    for secs in [40, 50, 60] {
+        assert!(!b.tick(at(t0, secs)).ran.contains(&"launch".to_string()));
+    }
+    assert!(!w.tmp.path.join("launched.txt").exists());
 }
