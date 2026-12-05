@@ -123,6 +123,7 @@ fn request(path: &Path, name: &str) -> OnboardRequest {
         http_token: None,
         token_server: None,
         plain_http: Vec::new(),
+        choices: Default::default(),
         fail_at: None,
     }
 }
@@ -1729,4 +1730,297 @@ fn root_url_mismatch_stops_lfs_imports_and_warns_without_lfs() {
             .any(|w| w.contains("FORGEJO_ROOT_URL") && w.contains("http://192.168.1.20:3000/")),
         "{listing:?}"
     );
+}
+
+// --- Guided remediation (OnboardIssue / OnboardChoices) -------------------
+
+use vcc_git_sync::onboard::{prepare_with_choices, OnboardChoices, OnboardIssue};
+
+fn issue<'a>(issues: &'a [OnboardIssue], code: &str) -> &'a OnboardIssue {
+    issues
+        .iter()
+        .find(|item| item.code == code)
+        .unwrap_or_else(|| panic!("no {code} issue: {issues:#?}"))
+}
+
+fn has_action(item: &OnboardIssue, kind: &str, target: Option<&str>) -> bool {
+    item.actions
+        .iter()
+        .any(|a| a.kind == kind && a.target.as_deref() == target)
+}
+
+fn sparse_large(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let big = fs::File::create(path).unwrap();
+    big.set_len(vcc_git_sync::integrity::default_large_file_bytes() + 1)
+        .unwrap();
+}
+
+#[test]
+fn remediation_issues_offer_fixes_and_choices_are_previewed_then_applied() {
+    let tmp = Temp::new();
+    let server = FakeServer::new(&tmp.path().join("server"));
+    let project = real_project(tmp.path(), "Guided");
+    let ignore = "*.bak\n";
+    let attributes = "*.png filter=lfs diff=lfs merge=lfs -text\n";
+    fs::write(project.join(".gitignore"), ignore).unwrap();
+    fs::write(project.join(".gitattributes"), attributes).unwrap();
+    // A large file inside Assets (with its folder .meta), one in a top-level
+    // tool folder, and a small binary the user wants in LFS.
+    sparse_large(&project.join("Assets").join("Big").join("huge.bin"));
+    fs::write(
+        project.join("Assets").join("Big").join("huge.bin.meta"),
+        "guid: h\n",
+    )
+    .unwrap();
+    fs::write(project.join("Assets").join("Big.meta"), "guid: b\n").unwrap();
+    sparse_large(&project.join("ClaudeHandoff").join("dump.bin"));
+    fs::write(project.join("Assets").join("data.bin"), b"small-binary").unwrap();
+    fs::write(project.join("Assets").join("data.bin.meta"), "guid: d\n").unwrap();
+    let before = fingerprint(&project);
+
+    let plan = vcc_git_sync::onboard::prepare_for(&project, None, &server, None, true).unwrap();
+    assert!(!plan.can_run, "{plan:?}");
+    assert_eq!(fingerprint(&project), before, "the plan writes nothing");
+    let huge = plan
+        .issues
+        .iter()
+        .find(|i| i.code == "large-file" && i.path.as_deref() == Some("Assets/Big/huge.bin"))
+        .unwrap_or_else(|| panic!("{:#?}", plan.issues));
+    assert_eq!(huge.severity, "block");
+    assert_eq!(
+        huge.size_bytes,
+        Some(vcc_git_sync::integrity::default_large_file_bytes() + 1)
+    );
+    assert!(has_action(huge, "add-lfs", Some("Assets/Big/huge.bin")));
+    assert!(has_action(huge, "add-ignore", Some("Assets/Big/huge.bin")));
+    assert!(has_action(huge, "add-ignore", Some("Assets/Big/")));
+    assert!(has_action(
+        huge,
+        "open-in-folder",
+        Some("Assets/Big/huge.bin")
+    ));
+    assert!(!huge
+        .actions
+        .iter()
+        .any(|a| a.target.as_deref() == Some("Assets/")));
+    assert!(!huge.guidance.is_empty() && !huge.title.is_empty());
+    let dump = plan
+        .issues
+        .iter()
+        .find(|i| i.code == "large-file" && i.path.as_deref() == Some("ClaudeHandoff/dump.bin"))
+        .unwrap();
+    assert!(has_action(dump, "add-ignore", Some("ClaudeHandoff/")));
+    let leaked = issue(&plan.issues, "never-sent-leaked");
+    assert!(has_action(leaked, "append-gitignore-template", None));
+    assert!(has_action(leaked, "open-in-folder", Some(".gitignore")));
+    let ids: std::collections::HashSet<&str> = plan.issues.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids.len(), plan.issues.len(), "issue ids are unique");
+
+    let choices = OnboardChoices {
+        extra_lfs: vec!["Assets\\data.bin".to_string()],
+        extra_ignore: vec!["./Assets/Big/".to_string(), "ClaudeHandoff/".to_string()],
+        append_gitignore_template: true,
+        append_gitattributes_template: false,
+    };
+    let fixed = prepare_with_choices(&project, None, &server, None, true, &choices).unwrap();
+    assert!(fixed.can_run, "{:#?}", fixed.issues);
+    assert_eq!(fingerprint(&project), before, "the preview writes nothing");
+    assert!(!fixed.issues.iter().any(|i| i.severity == "block"));
+    assert_eq!(fixed.lfs_files, plan.lfs_files + 1, "data.bin goes to LFS");
+    for path in [
+        "Library/",
+        "ClaudeHandoff/",
+        "Assets/Big/",
+        "Assets/Big.meta",
+    ] {
+        assert!(
+            fixed.ignored.iter().any(|i| i.path == path),
+            "{path}: {:?}",
+            fixed.ignored
+        );
+    }
+    let writes = fixed.writes.join("\n");
+    assert!(writes.contains("送らない指定 2 件"), "{writes}");
+    assert!(writes.contains("LFS に入れる指定 1 件"), "{writes}");
+    let user_before = user_files(&project);
+
+    let mut req = in_place(&project, "Guided");
+    req.choices = choices.clone();
+    let report = onboard(&req, &server).unwrap();
+    assert_eq!(report.status, "done", "{report:?}");
+    assert!(report.steps.iter().any(|s| s == "choices"), "{report:?}");
+    assert_eq!(user_files(&project), user_before, "only sync files change");
+    let ignore_after = fs::read_to_string(project.join(".gitignore")).unwrap();
+    assert!(ignore_after.starts_with(ignore), "{ignore_after}");
+    for line in [
+        "# >>> vcc-git-sync onboard: ignore >>>",
+        "/Assets/Big/\n",
+        "/Assets/Big.meta\n",
+        "/ClaudeHandoff/\n",
+        "/[Ll]ibrary/\n",
+    ] {
+        assert!(ignore_after.contains(line), "{line}: {ignore_after}");
+    }
+    let attributes_after = fs::read_to_string(project.join(".gitattributes")).unwrap();
+    assert!(
+        attributes_after.starts_with(attributes),
+        "{attributes_after}"
+    );
+    assert!(
+        attributes_after.contains("/Assets/data.bin filter=lfs diff=lfs merge=lfs -text\n"),
+        "{attributes_after}"
+    );
+    let journal = read_journal(&project).unwrap();
+    assert_eq!(journal.modified, [".gitignore", ".gitattributes"]);
+    let sent = bare_files(&server.bare("Guided"));
+    assert!(!sent.contains("ClaudeHandoff"), "{sent}");
+    assert!(!sent.contains("huge.bin"), "{sent}");
+    assert!(!sent.contains("Library/"), "{sent}");
+    assert!(sent.contains("Assets/data.bin\n"), "{sent}");
+    let attr = git_ok(&project, &["check-attr", "filter", "--", "Assets/data.bin"]);
+    assert!(attr.ends_with("filter: lfs"), "{attr}");
+
+    // Applying the same choices again adds nothing twice.
+    let again = vcc_git_sync::templates::apply_gitignore_choices(
+        &ignore_after,
+        true,
+        &["Assets/Big/".to_string(), "ClaudeHandoff/".to_string()],
+    );
+    assert!(again.is_none(), "{again:?}");
+}
+
+#[test]
+fn an_existing_gitattributes_without_lfs_is_fixed_by_appending_the_template() {
+    let tmp = Temp::new();
+    let server = FakeServer::new(&tmp.path().join("server"));
+    let project = real_project(tmp.path(), "NoLfsFix");
+    let attributes = "* text=auto\n";
+    fs::write(project.join(".gitattributes"), attributes).unwrap();
+    let before = fingerprint(&project);
+
+    let plan = vcc_git_sync::onboard::prepare_for(&project, None, &server, None, true).unwrap();
+    assert!(!plan.can_run);
+    let item = issue(&plan.issues, "no-lfs-rules");
+    assert_eq!(item.severity, "block");
+    assert!(has_action(item, "append-gitattributes-template", None));
+    assert!(has_action(item, "open-in-folder", Some(".gitattributes")));
+    assert_eq!(plan.lfs_files, 0);
+
+    let choices = OnboardChoices {
+        append_gitattributes_template: true,
+        ..OnboardChoices::default()
+    };
+    let fixed = prepare_with_choices(&project, None, &server, None, true, &choices).unwrap();
+    assert!(fixed.can_run, "{:#?}", fixed.issues);
+    assert_eq!(fixed.lfs_files, 1, "pic.png goes to LFS in the preview");
+    assert_eq!(fingerprint(&project), before);
+
+    let mut req = in_place(&project, "NoLfsFix");
+    req.choices = choices;
+    let report = onboard(&req, &server).unwrap();
+    assert_eq!(report.status, "done", "{report:?}");
+    let after = fs::read_to_string(project.join(".gitattributes")).unwrap();
+    assert!(after.starts_with(attributes), "{after}");
+    assert!(after.contains("*.png filter=lfs diff=lfs merge=lfs -text"));
+    assert!(!after.contains("* text=auto eol=lf"), "{after}");
+    assert_eq!(lfs_object_count(&server.bare("NoLfsFix")), 1);
+}
+
+#[test]
+fn invalid_choices_are_refused_before_anything_is_read_or_written() {
+    let tmp = Temp::new();
+    let server = FakeServer::new(&tmp.path().join("server"));
+    let project = real_project(tmp.path(), "Refuse");
+    let before = fingerprint(&project);
+    for bad in [
+        "",
+        "/abs",
+        "C:/x",
+        "a/../b",
+        "./.",
+        "Assets",
+        "Assets/",
+        "Packages/",
+        "Packages/com.x/big.bin",
+        "ProjectSettings/EditorSettings.asset",
+        ".git/config",
+        ".vcc-git-sync/project.json",
+        ".gitignore",
+        "Assets/.gitattributes",
+        "a\nb",
+        "a\0b",
+    ] {
+        let choices = OnboardChoices {
+            extra_ignore: vec![bad.to_string()],
+            ..OnboardChoices::default()
+        };
+        assert!(choices.normalized().is_err(), "{bad:?}");
+        assert!(
+            prepare_with_choices(&project, None, &server, None, true, &choices).is_err(),
+            "{bad:?}"
+        );
+        let mut req = in_place(&project, "Refuse");
+        req.choices = choices;
+        assert!(onboard(&req, &server).is_err(), "{bad:?}");
+    }
+    assert_eq!(fingerprint(&project), before);
+    let ok = OnboardChoices {
+        extra_lfs: vec![
+            ".\\Assets\\Sub Dir\\".to_string(),
+            "Assets/a.bin".to_string(),
+        ],
+        ..OnboardChoices::default()
+    }
+    .normalized()
+    .unwrap();
+    assert_eq!(ok.extra_lfs, ["Assets/Sub Dir/", "Assets/a.bin"]);
+}
+
+#[test]
+fn existing_git_and_a_taken_name_offer_their_way_out() {
+    let tmp = Temp::new();
+    let server = FakeServer::new(&tmp.path().join("server"));
+    let plain = real_project(tmp.path(), "PlainGitIssue");
+    git_ok(&plain, &["init", "-q", "-b", "main"]);
+    let plan = vcc_git_sync::onboard::prepare_for(&plain, None, &server, None, true).unwrap();
+    let item = issue(&plan.issues, "existing-git");
+    assert!(has_action(item, "switch-to-copy", None));
+
+    let other = sandbox(tmp.path(), "taken");
+    let theirs = onboard(&request(&other, "taken"), &server).unwrap();
+    assert_eq!(theirs.status, "done", "{theirs:?}");
+    let mine = sandbox(tmp.path(), "mine");
+    let plan = prepare(&mine, Some("taken"), &server).unwrap();
+    let item = issue(&plan.issues, "name-taken");
+    assert!(has_action(item, "use-alternative-name", Some("taken-2")));
+    assert!(has_action(item, "clone-instead", None));
+}
+
+#[test]
+fn copy_with_choices_writes_only_into_the_copy() {
+    let tmp = Temp::new();
+    let server = FakeServer::new(&tmp.path().join("server"));
+    let original = tmp.path().join("alcom").join("CopyFix");
+    write_project(&original);
+    sparse_large(&original.join("Handoff").join("dump.bin"));
+    let before = fingerprint(&original);
+    let choices = OnboardChoices {
+        extra_ignore: vec!["Handoff/".to_string()],
+        ..OnboardChoices::default()
+    };
+    let plan = prepare_with_choices(&original, None, &server, None, false, &choices).unwrap();
+    assert!(plan.can_run, "{:#?}", plan.issues);
+    assert!(!plan.issues.iter().any(|i| i.code == "large-file"));
+    let dest = tmp.path().join("projects").join("CopyFix");
+    copy_for_onboarding(&original, &dest, std::slice::from_ref(&original)).unwrap();
+    let mut req = request(&dest, "CopyFix");
+    req.choices = choices;
+    let report = onboard(&req, &server).unwrap();
+    assert_eq!(report.status, "done", "{report:?}");
+    assert_eq!(fingerprint(&original), before, "the original is untouched");
+    assert!(fs::read_to_string(dest.join(".gitignore"))
+        .unwrap()
+        .contains("/Handoff/\n"));
+    assert!(!bare_files(&server.bare("CopyFix")).contains("Handoff"));
 }

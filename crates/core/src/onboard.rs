@@ -58,8 +58,10 @@ use crate::sandbox::{
     sync_target, write_real_project_record, SandboxCopy, SyncTarget,
 };
 use crate::templates::{
-    ensure_manifest_eol, gitattributes_template, gitignore_preview, install_templates,
-    manifest_eol_missing, sync_managed_block, MANAGED_START,
+    add_onboard_ignore, add_onboard_lfs, append_gitattributes_template, append_gitignore_template,
+    apply_gitattributes_choices, apply_gitignore_choices, ensure_manifest_eol,
+    gitattributes_template, gitignore_preview, install_templates, manifest_eol_missing,
+    normalize_choice_path, sync_managed_block, PackageSyncPlan, MANAGED_START,
 };
 use crate::timefmt::now_rfc3339;
 use crate::transport::site_key;
@@ -157,9 +159,9 @@ impl Journal {
         for item in &self.modified {
             out.push(match item.as_str() {
                 ".gitignore" => format!(
-                    ".gitignore（前からあったファイル。末尾に足した「{MANAGED_START}」から「# <<< vcc-git-sync managed <<<」までを消せば元の内容です）"
+                    ".gitignore（前からあったファイル。末尾に足した「{MANAGED_START}」から「# <<< vcc-git-sync managed <<<」までと、「# >>> vcc-git-sync onboard: …」で始まるブロックを消せば元の内容です）"
                 ),
-                ".gitattributes" => ".gitattributes（前からあったファイル。末尾に足した /Packages/…json text eol=lf の行を消せば元の内容です）".to_string(),
+                ".gitattributes" => ".gitattributes（前からあったファイル。末尾に足した /Packages/…json text eol=lf の行と、「# >>> vcc-git-sync onboard: …」で始まるブロックを消せば元の内容です）".to_string(),
                 other => other.to_string(),
             });
         }
@@ -206,6 +208,427 @@ pub struct IgnoredEntry {
     pub kind: String,
 }
 
+/// What the user chose on the confirmation screen to fix a stop before the
+/// import: extra paths for LFS or to leave out, and whether to append the
+/// standard template rules to an existing `.gitignore` / `.gitattributes`.
+///
+/// The plan only previews them (nothing is written to the project); the
+/// import writes them into the project's `.gitignore` / `.gitattributes`
+/// (appended in marked blocks, existing lines kept) before the first commit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OnboardChoices {
+    pub extra_lfs: Vec<String>,
+    pub extra_ignore: Vec<String>,
+    pub append_gitignore_template: bool,
+    pub append_gitattributes_template: bool,
+}
+
+impl OnboardChoices {
+    /// Checked and normalized paths (see
+    /// [`crate::templates::normalize_choice_path`]), duplicates dropped.
+    /// An invalid path fails the whole request with a plain message.
+    pub fn normalized(&self) -> Result<OnboardChoices> {
+        let clean = |paths: &[String]| -> Result<Vec<String>> {
+            let mut out: Vec<String> = Vec::new();
+            for raw in paths {
+                let path = normalize_choice_path(raw)?;
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+            Ok(out)
+        };
+        Ok(OnboardChoices {
+            extra_lfs: clean(&self.extra_lfs)?,
+            extra_ignore: clean(&self.extra_ignore)?,
+            append_gitignore_template: self.append_gitignore_template,
+            append_gitattributes_template: self.append_gitattributes_template,
+        })
+    }
+
+    fn touches_ignore(&self) -> bool {
+        self.append_gitignore_template || !self.extra_ignore.is_empty()
+    }
+
+    fn touches_attributes(&self) -> bool {
+        self.append_gitattributes_template || !self.extra_lfs.is_empty()
+    }
+}
+
+/// One button on an [`OnboardIssue`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnboardAction {
+    /// One of:
+    /// "add-lfs", "add-ignore", "append-gitignore-template",
+    /// "append-gitattributes-template", "open-in-folder", "switch-to-copy",
+    /// "use-alternative-name", "clone-instead", "recheck", "open-registration"
+    pub kind: String,
+    pub label: String,
+    pub target: Option<String>,
+    pub note: Option<String>,
+}
+
+/// One stop or warning on the confirmation screen, with how to fix it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnboardIssue {
+    pub id: String,
+    /// "block" or "warn"
+    pub severity: String,
+    pub code: String,
+    pub title: String,
+    pub detail: String,
+    pub guidance: String,
+    pub path: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub actions: Vec<OnboardAction>,
+}
+
+fn action(
+    kind: &str,
+    label: impl Into<String>,
+    target: Option<String>,
+    note: Option<&str>,
+) -> OnboardAction {
+    OnboardAction {
+        kind: kind.to_string(),
+        label: label.into(),
+        target,
+        note: note.map(str::to_string),
+    }
+}
+
+fn recheck_action() -> OnboardAction {
+    action("recheck", "もう一度確認", None, None)
+}
+
+fn open_action(target: &str) -> OnboardAction {
+    action(
+        "open-in-folder",
+        "フォルダで表示",
+        Some(target.to_string()),
+        None,
+    )
+}
+
+fn registration_action() -> OnboardAction {
+    action("open-registration", "サーバー登録の設定へ", None, None)
+}
+
+const IGNORE_NOTE: &str =
+    "このPCには残りますが、サーバーとほかの PC には届きません（Assets の中なら .meta も一緒に除外します）";
+const LFS_NOTE: &str = "保存のたびにサーバー容量がファイルサイズ分増えます";
+
+/// "送らない" for `rel`, when the path may be ignored at all.
+fn ignore_action(rel: &str, label: impl Into<String>) -> Option<OnboardAction> {
+    let path = normalize_choice_path(rel).ok()?;
+    Some(action("add-ignore", label, Some(path), Some(IGNORE_NOTE)))
+}
+
+/// The folder offered for "「folder」ごと送らない" for a file: the top
+/// folder outside `Assets/`, or the file's own folder deeper in `Assets/`.
+/// `Assets/`, `Packages/` and `ProjectSettings/` as a whole are never offered.
+fn ignore_folder_for(rel: &str) -> Option<String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let folder = if parts[0].eq_ignore_ascii_case("Assets") {
+        if parts.len() < 3 {
+            return None;
+        }
+        format!("{}/", parts[..parts.len() - 1].join("/"))
+    } else {
+        format!("{}/", parts[0])
+    };
+    normalize_choice_path(&folder).ok()
+}
+
+#[derive(Default)]
+struct Issues(Vec<OnboardIssue>);
+
+impl Issues {
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        severity: &str,
+        code: &str,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        guidance: impl Into<String>,
+        path: Option<String>,
+        size_bytes: Option<u64>,
+        actions: Vec<OnboardAction>,
+    ) {
+        let base = match &path {
+            Some(path) => format!("{code}:{path}"),
+            None => code.to_string(),
+        };
+        let mut id = base.clone();
+        let mut n = 2;
+        while self.0.iter().any(|item| item.id == id) {
+            id = format!("{base}#{n}");
+            n += 1;
+        }
+        self.0.push(OnboardIssue {
+            id,
+            severity: severity.to_string(),
+            code: code.to_string(),
+            title: title.into(),
+            detail: detail.into(),
+            guidance: guidance.into(),
+            path,
+            size_bytes,
+            actions,
+        });
+    }
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// The issue for one §8.1 finding. `real` makes a large file a stop.
+fn finding_issue(issues: &mut Issues, project: &Path, item: &integrity::Finding, real: bool) {
+    let rel = item.path.as_str();
+    let path = Some(item.path.clone());
+    let detail = item.detail.clone();
+    let severity = item.severity.as_str();
+    match item.code.as_str() {
+        "large-file" => {
+            let size = fs::symlink_metadata(project.join(rel))
+                .ok()
+                .map(|meta| meta.len());
+            let mut actions = Vec::new();
+            if let Ok(target) = normalize_choice_path(rel) {
+                actions.push(action(
+                    "add-lfs",
+                    "このファイルを LFS に入れる",
+                    Some(target),
+                    Some(LFS_NOTE),
+                ));
+            }
+            actions.extend(ignore_action(rel, "このファイルを送らない（除外）"));
+            if let Some(folder) = ignore_folder_for(rel) {
+                actions.extend(ignore_action(
+                    &folder,
+                    format!("「{folder}」ごと送らない"),
+                ));
+            }
+            actions.push(open_action(rel));
+            let (severity, guidance) = if real {
+                ("block", "LFS に入らない大きなファイルは、一度送るとサーバーの履歴から消せません。「LFS に入れる」か「送らない（除外）」を選んでから、もう一度確認してください。選んだ指定は、取り込みのときに .gitattributes / .gitignore の末尾に足します（いまの行はそのまま残します）。")
+            } else {
+                ("warn", "このままでも取り込めますが、LFS に入れるか、送らない（除外）ことをおすすめします。選んだ指定は、取り込みのときに .gitattributes / .gitignore の末尾に足します。")
+            };
+            issues.push(
+                severity,
+                "large-file",
+                format!(
+                    "大きなファイルが LFS の対象外です（{}）",
+                    size.map(mib).unwrap_or_else(|| "サイズ不明".to_string())
+                ),
+                format!("{rel}: {detail}"),
+                guidance,
+                path,
+                size,
+                actions,
+            );
+        }
+        "symlink" => {
+            let mut actions = Vec::new();
+            actions.extend(ignore_action(rel, "このリンクを送らない（除外）"));
+            actions.push(open_action(rel));
+            actions.push(recheck_action());
+            issues.push(
+                severity,
+                "symlink",
+                "シンボリックリンクがあります",
+                format!("{rel}: {detail}"),
+                "シンボリックリンクは同期できません。リンクを消して中身を実際のファイルとして置くか、「送らない（除外）」を選んでください。",
+                path,
+                None,
+                actions,
+            );
+        }
+        "missing-meta" => issues.push(
+            severity,
+            "missing-meta",
+            ".meta ファイルがありません",
+            format!("{rel}: {detail}"),
+            "Unity でこのプロジェクトを開いて閉じると .meta が自動で作られます。そのあと「もう一度確認」を押してください。",
+            path,
+            None,
+            vec![open_action(rel), recheck_action()],
+        ),
+        "orphan-meta" => issues.push(
+            severity,
+            "orphan-meta",
+            "対応するファイルの無い .meta があります",
+            format!("{rel}: {detail}"),
+            "このままでも取り込めます。いらない .meta なら、Unity でプロジェクトを開くと整理されます。",
+            path,
+            None,
+            vec![open_action(rel)],
+        ),
+        "force-text" => issues.push(
+            severity,
+            "force-text",
+            "アセットの保存形式が Force Text ではありません",
+            detail,
+            "Unity で Edit → Project Settings → Editor を開き、Asset Serialization の Mode を「Force Text」にして保存してから、もう一度確認してください（このアプリは ProjectSettings のファイルを書き換えません）。",
+            path,
+            None,
+            vec![recheck_action()],
+        ),
+        "visible-meta" => issues.push(
+            severity,
+            "visible-meta",
+            ".meta ファイルが表示（Visible Meta Files）になっていません",
+            detail,
+            "Unity で Edit → Project Settings → Version Control を開き、Mode を「Visible Meta Files」にして保存してから、もう一度確認してください（このアプリは ProjectSettings のファイルを書き換えません）。",
+            path,
+            None,
+            vec![recheck_action()],
+        ),
+        "not-unity" => issues.push(
+            severity,
+            "not-unity",
+            "Unity のプロジェクトではありません",
+            detail,
+            "Assets・ProjectSettings フォルダと ProjectSettings/ProjectVersion.txt のある、Unity のプロジェクトのフォルダを選んでください。Unity で一度開くと作られます。",
+            path,
+            None,
+            vec![recheck_action()],
+        ),
+        "reserved-name" => {
+            let mut actions = vec![open_action(rel)];
+            actions.extend(ignore_action(rel, "このファイルを送らない（除外）"));
+            actions.push(recheck_action());
+            issues.push(
+                severity,
+                "reserved-name",
+                "Windows で使えない名前があります",
+                format!("{rel}: {detail}"),
+                "ほかの PC（Windows）で取り出せなくなるので、名前を変えてください（CON・AUX などの名前、<>:\"|?* の文字、末尾のピリオドや空白は使えません）。Unity の中で変えると .meta も一緒に変わります。",
+                path,
+                None,
+                actions,
+            );
+        }
+        code @ ("case-collision" | "unicode-collision") => {
+            let first = rel.split(" | ").next().unwrap_or(rel).to_string();
+            issues.push(
+                severity,
+                code,
+                if code == "case-collision" {
+                    "大文字・小文字だけが違う名前があります"
+                } else {
+                    "見た目が同じ（正規化すると同じ）名前があります"
+                },
+                format!("{rel}: {detail}"),
+                "Windows や macOS では同じ名前として扱われ、片方が消えたように見えます。どちらかの名前を変えるか、片方にまとめてから、もう一度確認してください。",
+                path,
+                None,
+                vec![open_action(&first), recheck_action()],
+            );
+        }
+        "nfd-name" => issues.push(
+            severity,
+            "nfd-name",
+            "macOS 形式（NFD）の名前があります",
+            format!("{rel}: {detail}"),
+            "このままでも取り込めます。ほかの PC で別の名前に見えることがあるので、気になる場合は名前を付け直してください。",
+            path,
+            None,
+            vec![open_action(rel)],
+        ),
+        "long-path" => issues.push(
+            severity,
+            "long-path",
+            "パスがとても長いファイルがあります",
+            format!("{rel}: {detail}"),
+            "このままでも取り込めますが、Windows ではパスが長すぎて取り出せないことがあります。フォルダや名前を短くすると安全です。",
+            path,
+            None,
+            vec![open_action(rel)],
+        ),
+        other => issues.push(
+            severity,
+            other,
+            "取り込み前の検査で見つかった点",
+            format!("{rel}: {detail}"),
+            item.user_message(),
+            path,
+            None,
+            vec![recheck_action()],
+        ),
+    }
+}
+
+/// Package notes as warnings with plain guidance.
+fn package_issues(issues: &mut Issues, report: &crate::packages::PackageReport) {
+    let warnings = package_warnings(report);
+    let mut rest: Vec<&String> = warnings.iter().collect();
+    for entry in &report.packages {
+        let Some(warning) = &entry.warning else {
+            continue;
+        };
+        let text = format!("{}: {warning}", entry.name);
+        rest.retain(|item| **item != text);
+        let (code, title, guidance) = if entry.class == "local" {
+            (
+                "handmade-package",
+                format!("手作りのパッケージ「{}」は中身ごと送ります", entry.name),
+                "vpm-manifest.json に無いパッケージなので、vrc-get では戻せません。中身ごと同期します。このままで取り込めます。",
+            )
+        } else {
+            (
+                "package-note",
+                format!("パッケージ「{}」は中身ごと送ります", entry.name),
+                "vpm-manifest.json の版と中身が一致しないので、中身ごと同期します。このままで取り込めます。",
+            )
+        };
+        issues.push(
+            "warn",
+            code,
+            title,
+            text.clone(),
+            guidance,
+            Some(format!("Packages/{}/", entry.name)),
+            None,
+            Vec::new(),
+        );
+    }
+    for dep in &report.file_dependencies {
+        let text =
+            format!("{dep}: manifest.json の file: 参照はプロジェクトの外を指すため同期できません");
+        rest.retain(|item| **item != text);
+        issues.push(
+            "warn",
+            "external-package-ref",
+            format!("プロジェクトの外を指すパッケージ「{dep}」があります"),
+            text.clone(),
+            "file: で参照しているパッケージは送りません。ほかの PC では同じ場所に同じパッケージを置くか、Packages フォルダの中に入れてから取り込んでください。",
+            Some("Packages/manifest.json".to_string()),
+            None,
+            vec![open_action("Packages/manifest.json")],
+        );
+    }
+    for note in rest {
+        issues.push(
+            "warn",
+            "package-note",
+            "パッケージについてのお知らせ",
+            note.clone(),
+            "このままで取り込めます。",
+            None,
+            None,
+            Vec::new(),
+        );
+    }
+}
+
 /// The confirmation screen for case A. Computed without writing.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct OnboardPlan {
@@ -243,6 +666,10 @@ pub struct OnboardPlan {
     pub root_url_status: RootUrlStatus,
     /// The server's configured `ROOT_URL`, when the server reported it.
     pub server_root_url: Option<String>,
+    /// Every stop and warning above, structured, with how to fix it and the
+    /// actions the screen can offer. `stop_reasons`, `warnings` and
+    /// `integrity` stay for older callers.
+    pub issues: Vec<OnboardIssue>,
 }
 
 /// Work out the confirmation screen. Writes nothing to `project`.
@@ -282,6 +709,31 @@ pub fn prepare_for(
     unity: Option<&UnityProbe>,
     in_place: bool,
 ) -> Result<OnboardPlan> {
+    prepare_with_choices(
+        project,
+        repo_name,
+        api,
+        unity,
+        in_place,
+        &OnboardChoices::default(),
+    )
+}
+
+/// [`prepare_for`] with the fixes the user picked on the screen
+/// ([`OnboardChoices`]). The choices are only previewed: the file list, the
+/// LFS split and the checks are worked out as if they were already in the
+/// project's `.gitignore` / `.gitattributes`, and nothing is written to
+/// `project`. An invalid path in `choices` fails with a plain message.
+pub fn prepare_with_choices(
+    project: &Path,
+    repo_name: Option<&str>,
+    api: &dyn ServerApi,
+    unity: Option<&UnityProbe>,
+    in_place: bool,
+    choices: &OnboardChoices,
+) -> Result<OnboardPlan> {
+    let choices = choices.normalized()?;
+    let mut issues = Issues::default();
     let meta = fs::symlink_metadata(project).map_err(|e| Error::io(project, e))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(Error::message("フォルダではないので取り込めません"));
@@ -305,34 +757,91 @@ pub fn prepare_for(
     let real = fresh_in_place || started_here;
     if in_place {
         if let Err(err) = &record {
-            stop_reasons.push(format!("同期の対象として確かめられません: {err}"));
+            let reason = format!("同期の対象として確かめられません: {err}");
+            issues.push(
+                "block",
+                "target-check",
+                "同期の対象か確かめられません",
+                reason.clone(),
+                "フォルダが読めるか（ほかのアプリが使っていないか、権限があるか）を確かめてから、もう一度確認してください。",
+                None,
+                None,
+                vec![recheck_action()],
+            );
+            stop_reasons.push(reason);
         }
     }
     if busy(project, unity) {
-        stop_reasons.push(
+        let reason =
             "Unity が開いているか、Git の操作が途中です。閉じてからもう一度試してください。"
-                .to_string(),
+                .to_string();
+        issues.push(
+            "block",
+            "busy",
+            "Unity が開いているか、Git の操作が途中です",
+            reason.clone(),
+            "このプロジェクトを開いている Unity を閉じてください。Git の操作が途中なら、終わらせてから「もう一度確認」を押してください。",
+            None,
+            None,
+            vec![recheck_action()],
         );
+        stop_reasons.push(reason);
     }
     let existing_git = fs::symlink_metadata(project.join(".git")).is_ok();
     if fresh_in_place {
         if existing_git {
-            stop_reasons.push(match git_origin(project) {
+            let reason = match git_origin(project) {
                 Some(origin) => format!(
                     "このフォルダはすでに別のリモート（origin: {}）を向いた Git リポジトリです。この場所では同期を始めません（何も書いていません）。",
                     redact(&origin)
                 ),
                 None => "このフォルダはすでに Git リポジトリ（.git）です。このアプリが作っていない Git リポジトリは引き継がないので、この場所では同期を始めません（何も書いていません）。「コピーを作って取り込む」は使えます。".to_string(),
-            });
+            };
+            issues.push(
+                "block",
+                "existing-git",
+                "すでに Git リポジトリです",
+                reason.clone(),
+                "このアプリが作っていない .git は引き継ぎません。元のフォルダには手を付けずに、コピーを作ってそちらで同期を始められます。",
+                Some(".git".to_string()),
+                None,
+                vec![action(
+                    "switch-to-copy",
+                    "「コピーを作って取り込む」に切り替える",
+                    None,
+                    None,
+                )],
+            );
+            stop_reasons.push(reason);
         }
         if !project.join("Assets").is_dir() {
-            stop_reasons.push(
+            let reason =
                 "Assets フォルダがありません。Unity のプロジェクトの形ではないので始めません。"
-                    .to_string(),
+                    .to_string();
+            issues.push(
+                "block",
+                "not-unity",
+                "Assets フォルダがありません",
+                reason.clone(),
+                "Unity のプロジェクトのフォルダ（Assets と ProjectSettings があるフォルダ）を選んでください。",
+                Some("Assets".to_string()),
+                None,
+                vec![recheck_action()],
             );
+            stop_reasons.push(reason);
         }
     } else if existing_git {
         if let Some(reason) = git_shape_problem(project, journal.as_ref()) {
+            issues.push(
+                "block",
+                "git-shape",
+                "いまの Git リポジトリの形では取り込めません",
+                reason.clone(),
+                "ブランチを main にする、または origin を外すなど、上の説明どおりに直してから「もう一度確認」を押してください。",
+                Some(".git".to_string()),
+                None,
+                vec![recheck_action()],
+            );
             stop_reasons.push(reason);
         }
     }
@@ -349,9 +858,20 @@ pub fn prepare_for(
         .filter(|name| !name.is_empty());
     if let (Some(fixed), Some(asked)) = (&fixed, &requested) {
         if asked != fixed {
-            stop_reasons.push(format!(
+            let reason = format!(
                 "前回の取り込みでサーバーにリポジトリ「{fixed}」を作ってあるので、名前は変えられません。この名前のまま続けてください。"
-            ));
+            );
+            issues.push(
+                "block",
+                "repo-name-fixed",
+                "リポジトリ名は変えられません",
+                reason.clone(),
+                format!("名前を「{fixed}」に戻して続けてください。"),
+                None,
+                None,
+                vec![recheck_action()],
+            );
+            stop_reasons.push(reason);
         }
     }
     let repo_name = fixed
@@ -361,9 +881,20 @@ pub fn prepare_for(
         .unwrap_or_else(|| suggest_repo_name(&folder_name));
     let name_valid = repo_name_ok(&repo_name);
     if !name_valid {
-        stop_reasons.push(format!(
+        let reason = format!(
             "リポジトリ名「{repo_name}」は使えません。英数字と - _ . だけにしてください（先頭の . と末尾の .git は不可）。"
-        ));
+        );
+        issues.push(
+            "block",
+            "repo-name-invalid",
+            "このリポジトリ名は使えません",
+            reason.clone(),
+            "英数字と - _ . だけの名前にしてください（先頭の . と末尾の .git は使えません）。",
+            None,
+            None,
+            vec![recheck_action()],
+        );
+        stop_reasons.push(reason);
     }
 
     let mut owner = String::new();
@@ -378,10 +909,19 @@ pub fn prepare_for(
             root_url = api.root_url_check();
             let created = journal.as_ref().and_then(|j| j.repo_id).is_some();
             if api.cannot_create() && !created {
-                stop_reasons.push(
-                    "トークンにリポジトリを作る権限がありません。「repository: 読み書き（write:repository）」に加えて「user: 読み書き（write:user）」を付けたトークンを登録し直してください。"
-                        .to_string(),
+                let reason = "トークンにリポジトリを作る権限がありません。「repository: 読み書き（write:repository）」に加えて「user: 読み書き（write:user）」を付けたトークンを登録し直してください。"
+                    .to_string();
+                issues.push(
+                    "block",
+                    "token-scope",
+                    "トークンにリポジトリを作る権限がありません",
+                    reason.clone(),
+                    "サーバーの画面でトークンを作り直し、「repository: 読み書き」と「user: 読み書き」の両方を付けてから、サーバー登録の設定で登録し直してください。",
+                    None,
+                    None,
+                    vec![registration_action(), recheck_action()],
                 );
+                stop_reasons.push(reason);
             }
             if name_valid {
                 match api.get_repo(&owner, &repo_name) {
@@ -389,20 +929,54 @@ pub fn prepare_for(
                     }
                     Ok(Some(repo)) => {
                         alternative_name = free_name(api, &owner, &repo_name);
+                        let mut actions = Vec::new();
+                        if let Some(alt) = &alternative_name {
+                            actions.push(action(
+                                "use-alternative-name",
+                                format!("「{alt}」という名前で登録する"),
+                                Some(alt.clone()),
+                                None,
+                            ));
+                        }
+                        actions.push(action(
+                            "clone-instead",
+                            "サーバー側を別のフォルダに clone する",
+                            None,
+                            None,
+                        ));
+                        issues.push(
+                            "block",
+                            "name-taken",
+                            format!("サーバーに同じ名前のリポジトリ「{}」があります", repo.name),
+                            format!(
+                                "サーバーのリポジトリ「{}」はこのプロジェクトのものではありません。どちらも変更していません。",
+                                repo.name
+                            ),
+                            "別の名前で登録するか、サーバーにあるほうを別のフォルダに clone してください。",
+                            None,
+                            None,
+                            actions,
+                        );
                         name_taken = Some(repo);
                     }
                     Ok(None) => {}
                     Err(err) => {
                         server_ok = false;
-                        stop_reasons.push(format!("サーバーに確認できません: {err}"));
+                        let reason = format!("サーバーに確認できません: {err}");
+                        server_issue(&mut issues, &reason);
+                        stop_reasons.push(reason);
                     }
                 }
             }
         }
-        Err(err) => stop_reasons.push(format!("サーバーに確認できません: {err}")),
+        Err(err) => {
+            let reason = format!("サーバーに確認できません: {err}");
+            server_issue(&mut issues, &reason);
+            stop_reasons.push(reason);
+        }
     }
 
-    let scan = scan(project)?;
+    let scan = scan(project, &choices)?;
     let lfs_set: HashSet<&str> = scan.lfs.iter().map(String::as_str).collect();
     let is_lfs = |rel: &str| lfs_set.contains(rel);
     let names: Vec<String> = scan.files.iter().map(|(rel, _)| rel.clone()).collect();
@@ -420,6 +994,13 @@ pub fn prepare_for(
         .filter(|item| !(real && item.code == "large-file"))
         .map(|item| format!("{}: {}（{}）", item.code, item.path, item.detail))
         .collect();
+    for item in integrity
+        .findings
+        .iter()
+        .filter(|item| item.code != "gitattributes")
+    {
+        finding_issue(&mut issues, project, item, real);
+    }
     if real {
         for item in integrity
             .findings
@@ -434,11 +1015,26 @@ pub fn prepare_for(
     }
     if let Ok(report) = classify_packages(project) {
         warnings.extend(package_warnings(&report));
+        package_issues(&mut issues, &report);
     }
     for nested in &scan.nested {
-        stop_reasons.push(format!(
-            "{nested} は別の Git リポジトリです。入れ子のリポジトリは同期できません。"
-        ));
+        let reason =
+            format!("{nested} は別の Git リポジトリです。入れ子のリポジトリは同期できません。");
+        let mut actions = Vec::new();
+        actions.extend(ignore_action(nested, format!("「{nested}」ごと送らない")));
+        actions.push(open_action(nested.trim_end_matches('/')));
+        actions.push(recheck_action());
+        issues.push(
+            "block",
+            "nested-git",
+            "フォルダの中に別の Git リポジトリがあります",
+            reason.clone(),
+            "入れ子の Git リポジトリは同期できません。そのフォルダを「送らない（除外）」にするか、プロジェクトの外に移すか、中の .git を片付けてから、もう一度確認してください。",
+            Some(nested.clone()),
+            None,
+            actions,
+        );
+        stop_reasons.push(reason);
     }
     let leaked: std::collections::BTreeSet<String> = scan
         .files
@@ -447,18 +1043,55 @@ pub fn prepare_for(
         .filter(|top| NEVER_SENT.contains(&top.to_ascii_lowercase().as_str()))
         .collect();
     for top in leaked {
-        stop_reasons.push(format!(
+        let reason = format!(
             "{top}/ が送るファイルに入っています（Unity が作り直すフォルダなので同期しません）。前からある .gitignore に /{top}/ を足してから、もう一度確認してください。"
-        ));
+        );
+        issues.push(
+            "block",
+            "never-sent-leaked",
+            format!("Unity が作り直すフォルダ {top}/ が送る対象に入っています"),
+            reason.clone(),
+            "前からある .gitignore に、Library・Temp・Logs などを送らない標準の行がありません。標準の除外設定を末尾に足すと直ります（いまの行はそのまま残します）。",
+            Some(format!("{top}/")),
+            None,
+            vec![
+                action(
+                    "append-gitignore-template",
+                    "標準の除外設定（.gitignore 雛形）を末尾に足す",
+                    None,
+                    Some("いまの .gitignore の行は消さずに、足りない行だけを末尾に足します"),
+                ),
+                open_action(".gitignore"),
+            ],
+        );
+        stop_reasons.push(reason);
     }
     if real
+        && !choices.touches_attributes()
         && fs::read_to_string(project.join(".gitattributes"))
             .is_ok_and(|text| !text.contains("filter=lfs"))
     {
-        stop_reasons.push(
-            "前からある .gitattributes に LFS の指定（filter=lfs）が1つもありません。このままでは画像や音声が LFS に入らず、サーバーの履歴から消せなくなるので始めません。.gitattributes に LFS の行を足すか、ファイルを別の場所に移してから、もう一度確認してください。"
-                .to_string(),
+        let reason = "前からある .gitattributes に LFS の指定（filter=lfs）が1つもありません。このままでは画像や音声が LFS に入らず、サーバーの履歴から消せなくなるので始めません。.gitattributes に LFS の行を足すか、ファイルを別の場所に移してから、もう一度確認してください。"
+            .to_string();
+        issues.push(
+            "block",
+            "no-lfs-rules",
+            "前からある .gitattributes に LFS の指定がありません",
+            reason.clone(),
+            "標準の LFS 設定（画像・音声・FBX などを LFS に送る行）を末尾に足すと直ります。いまの行はそのまま残します。",
+            Some(".gitattributes".to_string()),
+            None,
+            vec![
+                action(
+                    "append-gitattributes-template",
+                    "標準の LFS 設定（.gitattributes 雛形）を末尾に足す",
+                    None,
+                    Some("いまの .gitattributes の行は消さずに、足りない LFS の行だけを末尾に足します"),
+                ),
+                open_action(".gitattributes"),
+            ],
         );
+        stop_reasons.push(reason);
     }
     let mut files = 0;
     let mut bytes = 0;
@@ -473,6 +1106,17 @@ pub fn prepare_for(
         }
     }
     if let Some(msg) = root_url.mismatch_message() {
+        let severity = if lfs_files > 0 { "block" } else { "warn" };
+        issues.push(
+            severity,
+            "root-url-mismatch",
+            "サーバーのアドレスの設定（ROOT_URL）がこの PC の接続先と違います",
+            msg.clone(),
+            "サーバーの server/.env の FORGEJO_ROOT_URL を、この PC がつないでいるアドレスにして docker compose up -d し直してから、もう一度確認してください。",
+            None,
+            None,
+            vec![registration_action(), recheck_action()],
+        );
         if lfs_files > 0 {
             stop_reasons.push(msg);
         } else {
@@ -504,15 +1148,79 @@ pub fn prepare_for(
         unity_version: unity_version(project),
         leftovers: journal.map(|j| j.leftovers()).unwrap_or_default(),
         in_place: real,
-        writes: planned_writes(project, real),
+        writes: planned_writes(project, real, &choices),
         root_url_status: root_url.status,
         server_root_url: root_url.server_root_url,
+        issues: issues.0,
     })
+}
+
+fn server_issue(issues: &mut Issues, reason: &str) {
+    issues.push(
+        "block",
+        "server-error",
+        "サーバーに確認できません",
+        reason.to_string(),
+        "サーバーが動いているか、アドレスとトークンが正しいかを確かめてください。サーバー登録の設定で登録し直すと直ることがあります。",
+        None,
+        None,
+        vec![registration_action(), recheck_action()],
+    );
+}
+
+/// Whether the choices add lines to the project's `.gitignore` (the
+/// template counts as its text when the file is absent).
+fn choices_change_ignore(project: &Path, choices: &OnboardChoices) -> bool {
+    if !choices.touches_ignore() {
+        return false;
+    }
+    let text = fs::read_to_string(project.join(".gitignore"))
+        .unwrap_or_else(|_| gitignore_preview(&empty_package_plan()));
+    apply_gitignore_choices(
+        &text,
+        choices.append_gitignore_template,
+        &choices.extra_ignore,
+    )
+    .is_some()
+}
+
+/// [`choices_change_ignore`] for `.gitattributes`.
+fn choices_change_attributes(project: &Path, choices: &OnboardChoices) -> bool {
+    if !choices.touches_attributes() {
+        return false;
+    }
+    let text = fs::read_to_string(project.join(".gitattributes"))
+        .unwrap_or_else(|_| gitattributes_template().to_string());
+    apply_gitattributes_choices(
+        &text,
+        choices.append_gitattributes_template,
+        &choices.extra_lfs,
+    )
+    .is_some()
+}
+
+fn empty_package_plan() -> PackageSyncPlan {
+    PackageSyncPlan {
+        track_contents: false,
+        track_dirs: Vec::new(),
+    }
+}
+
+/// Plain words for what the choices add, for [`planned_writes`].
+fn choice_words(template: bool, template_words: &str, extra: usize, extra_words: &str) -> String {
+    let mut parts = Vec::new();
+    if template {
+        parts.push(template_words.to_string());
+    }
+    if extra > 0 {
+        parts.push(format!("{extra_words} {extra} 件"));
+    }
+    parts.join("と")
 }
 
 /// What an import writes into `project`, for the confirmation screen and
 /// the CLI. It follows [`run_steps`]: nothing else is written there.
-fn planned_writes(project: &Path, real: bool) -> Vec<String> {
+fn planned_writes(project: &Path, real: bool, choices: &OnboardChoices) -> Vec<String> {
     let mut out = Vec::new();
     if fs::symlink_metadata(project.join(".git")).is_ok() {
         out.push(".git/（すでにあります。そのまま使います）".to_string());
@@ -527,32 +1235,65 @@ fn planned_writes(project: &Path, real: bool) -> Vec<String> {
         );
     }
     let ignore = project.join(".gitignore");
-    if !ignore.is_file() {
-        out.push(
-            ".gitignore（新しく作ります。Library・Temp・Logs・obj・UserSettings と、vrc-get で戻せる Packages を送らない雛形）"
-                .to_string(),
-        );
-    } else if fs::read_to_string(&ignore).is_ok_and(|text| text.contains(MANAGED_START)) {
-        out.push(
-            ".gitignore（すでにあります。末尾の vcc-git-sync の管理ブロックだけを書き直します。ほかの行は変えません）"
-                .to_string(),
-        );
+    let ignore_extra = if choices_change_ignore(project, choices) {
+        format!(
+            "。さらに、選んだ{}を末尾の専用ブロック（# >>> vcc-git-sync onboard: … >>>）に足します",
+            choice_words(
+                choices.append_gitignore_template,
+                "標準の除外設定（雛形の足りない行）",
+                choices.extra_ignore.len(),
+                "送らない指定",
+            )
+        )
     } else {
-        out.push(
-            ".gitignore（すでにあります。いまの行はそのまま残し、末尾に vcc-git-sync の管理ブロック（Packages の除外）を足します）"
-                .to_string(),
-        );
+        String::new()
+    };
+    if !ignore.is_file() {
+        out.push(format!(
+            ".gitignore（新しく作ります。Library・Temp・Logs・obj・UserSettings と、vrc-get で戻せる Packages を送らない雛形{ignore_extra}）"
+        ));
+    } else if fs::read_to_string(&ignore).is_ok_and(|text| text.contains(MANAGED_START)) {
+        out.push(format!(
+            ".gitignore（すでにあります。末尾の vcc-git-sync の管理ブロックだけを書き直します{ignore_extra}。ほかの行は変えません）"
+        ));
+    } else {
+        out.push(format!(
+            ".gitignore（すでにあります。いまの行はそのまま残し、末尾に vcc-git-sync の管理ブロック（Packages の除外）を足します{ignore_extra}）"
+        ));
     }
     let attributes = project.join(".gitattributes");
-    if !attributes.is_file() {
-        out.push(
-            ".gitattributes（新しく作ります。画像・音声・FBX などを LFS に送る雛形）".to_string(),
-        );
+    let attributes_extra = if choices_change_attributes(project, choices) {
+        Some(format!(
+            "選んだ{}を末尾の専用ブロック（# >>> vcc-git-sync onboard: … >>>）に足します",
+            choice_words(
+                choices.append_gitattributes_template,
+                "標準の LFS 設定（雛形の足りない LFS の行）",
+                choices.extra_lfs.len(),
+                "LFS に入れる指定",
+            )
+        ))
     } else {
-        match manifest_eol_missing(project) {
-            0 => out.push(".gitattributes（すでにあります。変えません）".to_string()),
-            n => out.push(format!(
+        None
+    };
+    if !attributes.is_file() {
+        out.push(match &attributes_extra {
+            Some(extra) => format!(
+                ".gitattributes（新しく作ります。画像・音声・FBX などを LFS に送る雛形。{extra}）"
+            ),
+            None => ".gitattributes（新しく作ります。画像・音声・FBX などを LFS に送る雛形）"
+                .to_string(),
+        });
+    } else {
+        match (manifest_eol_missing(project), &attributes_extra) {
+            (0, None) => out.push(".gitattributes（すでにあります。変えません）".to_string()),
+            (0, Some(extra)) => out.push(format!(
+                ".gitattributes（すでにあります。いまの行はそのまま残し、{extra}）"
+            )),
+            (n, None) => out.push(format!(
                 ".gitattributes（すでにあります。いまの行はそのまま残し、末尾に Packages の manifest の改行指定を {n} 行足します）"
+            )),
+            (n, Some(extra)) => out.push(format!(
+                ".gitattributes（すでにあります。いまの行はそのまま残し、末尾に Packages の manifest の改行指定を {n} 行足します。また、{extra}）"
             )),
         }
     }
@@ -665,18 +1406,39 @@ struct Scan {
 /// given to Git from outside, so those paths are decided here from the same
 /// classification: the three manifests and the tracked (handmade or changed)
 /// package folders are sent, every other package folder is not.
-fn scan(project: &Path) -> Result<Scan> {
+///
+/// The user's [`OnboardChoices`] are previewed the same way, without
+/// writing to the project: with no `.gitignore` / `.gitattributes` the
+/// template plus the choices is given to Git from the temp folder; with one,
+/// only the lines the import would append are given (ignore rules through
+/// `core.excludesFile`, attributes through the temp `info/attributes`, which
+/// like an appended line overrides the project's own earlier lines).
+fn scan(project: &Path, choices: &OnboardChoices) -> Result<Scan> {
     let temp = std::env::temp_dir().join(format!(
         "vcc-git-sync-plan-{}",
         uuid::Uuid::new_v4().simple()
     ));
     fs::create_dir_all(&temp).map_err(|e| Error::io(&temp, e))?;
-    let result = scan_with(project, &temp);
+    let result = scan_with(project, &temp, choices);
     let _ = fs::remove_dir_all(&temp);
     result
 }
 
-fn scan_with(project: &Path, temp: &Path) -> Result<Scan> {
+/// Only the lines `after` adds to `before` (both line lists, compared
+/// trimmed), for a preview layered on the project's own file.
+fn added_lines(before: &str, after: &str) -> String {
+    let have: HashSet<&str> = crate::strip_bom(before).lines().map(str::trim).collect();
+    let mut out = String::new();
+    for line in after.lines() {
+        if !have.contains(line.trim()) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn scan_with(project: &Path, temp: &Path, choices: &OnboardChoices) -> Result<Scan> {
     let git_dir = temp.join("git");
     let init = plain_git(temp, &["init", "-q", "--bare", "git"], None)?;
     if !init.status.success() {
@@ -684,24 +1446,60 @@ fn scan_with(project: &Path, temp: &Path) -> Result<Scan> {
     }
     let package_plan = classify_packages(project)
         .map(|report| report.sync_plan)
-        .unwrap_or(crate::templates::PackageSyncPlan {
-            track_contents: false,
-            track_dirs: Vec::new(),
-        });
+        .unwrap_or_else(|_| empty_package_plan());
     let ignore = temp.join("ignore");
     let attributes = temp.join("attributes");
-    let ignore_text = if project.join(".gitignore").is_file() {
-        String::new()
-    } else {
-        gitignore_preview(&package_plan)
+    let ignore_text = match fs::read_to_string(project.join(".gitignore")) {
+        Ok(current) if project.join(".gitignore").is_file() => apply_gitignore_choices(
+            &current,
+            choices.append_gitignore_template,
+            &choices.extra_ignore,
+        )
+        .map(|after| added_lines(&current, &after))
+        .unwrap_or_default(),
+        _ => {
+            let base = gitignore_preview(&package_plan);
+            apply_gitignore_choices(
+                &base,
+                choices.append_gitignore_template,
+                &choices.extra_ignore,
+            )
+            .unwrap_or(base)
+        }
     };
     fs::write(&ignore, ignore_text).map_err(|e| Error::io(&ignore, e))?;
-    let attributes_text = if project.join(".gitattributes").is_file() {
-        ""
-    } else {
-        gitattributes_template()
-    };
+    let (attributes_text, info_attributes) =
+        match fs::read_to_string(project.join(".gitattributes")) {
+            Ok(current) if project.join(".gitattributes").is_file() => (
+                String::new(),
+                apply_gitattributes_choices(
+                    &current,
+                    choices.append_gitattributes_template,
+                    &choices.extra_lfs,
+                )
+                .map(|after| added_lines(&current, &after))
+                .unwrap_or_default(),
+            ),
+            _ => {
+                let base = gitattributes_template();
+                (
+                    apply_gitattributes_choices(
+                        base,
+                        choices.append_gitattributes_template,
+                        &choices.extra_lfs,
+                    )
+                    .unwrap_or_else(|| base.to_string()),
+                    String::new(),
+                )
+            }
+        };
     fs::write(&attributes, attributes_text).map_err(|e| Error::io(&attributes, e))?;
+    if !info_attributes.is_empty() {
+        let info = git_dir.join("info");
+        fs::create_dir_all(&info).map_err(|e| Error::io(&info, e))?;
+        let path = info.join("attributes");
+        fs::write(&path, info_attributes).map_err(|e| Error::io(&path, e))?;
+    }
     let git_dir_arg = format!("--git-dir={}", git_dir.display());
     let work_tree_arg = format!("--work-tree={}", project.display());
     let excludes = format!("core.excludesFile={}", ignore.display());
@@ -917,6 +1715,10 @@ pub struct OnboardRequest {
     /// Server URLs the user allowed for plain http outside the LAN rule
     /// (see [`crate::transport`]).
     pub plain_http: Vec<String>,
+    /// Fixes the user picked on the confirmation screen. They are written
+    /// into the project's `.gitignore` / `.gitattributes` (appended in marked
+    /// blocks) before the first commit.
+    pub choices: OnboardChoices,
     #[doc(hidden)]
     pub fail_at: Option<FailPoint>,
 }
@@ -932,6 +1734,7 @@ impl std::fmt::Debug for OnboardRequest {
             .field("http_token", &self.http_token.is_some())
             .field("token_server", &self.token_server)
             .field("plain_http", &self.plain_http)
+            .field("choices", &self.choices)
             .field("fail_at", &self.fail_at)
             .finish()
     }
@@ -990,12 +1793,14 @@ pub fn onboard(request: &OnboardRequest, api: &dyn ServerApi) -> Result<OnboardR
         )));
     }
     let real = target.is_none() || matches!(target, Some(SyncTarget::RealProject(_)));
-    let plan = prepare_for(
+    let choices = request.choices.normalized()?;
+    let plan = prepare_with_choices(
         project,
         Some(&request.repo_name),
         api,
         request.unity.as_ref(),
         request.in_place,
+        &choices,
     )?;
     if let Some(repo) = plan.name_taken.clone() {
         let mut report = OnboardReport::new(
@@ -1034,7 +1839,15 @@ pub fn onboard(request: &OnboardRequest, api: &dyn ServerApi) -> Result<OnboardR
     journal.in_place = journal.in_place || real;
     let mut report = OnboardReport::new("partial", project, "");
     report.plan = Some(plan.clone());
-    let result = run_steps(request, api, &plan, real, &mut journal, &mut report);
+    let result = run_steps(
+        request,
+        &choices,
+        api,
+        &plan,
+        real,
+        &mut journal,
+        &mut report,
+    );
     match result {
         Ok(()) => {
             journal.state = STATE_DONE.to_string();
@@ -1096,6 +1909,7 @@ fn fail(request: &OnboardRequest, point: FailPoint) -> Result<()> {
 
 fn run_steps(
     request: &OnboardRequest,
+    choices: &OnboardChoices,
     api: &dyn ServerApi,
     plan: &OnboardPlan,
     real: bool,
@@ -1119,6 +1933,7 @@ fn run_steps(
     let had_ignore = project.join(".gitignore").exists();
     let had_attributes = project.join(".gitattributes").exists();
     let eol_missing = manifest_eol_missing(project);
+    let attributes_by_choice = had_attributes && choices_change_attributes(project, choices);
     if !project.join(".git").exists() {
         // Recorded first, so a failure inside init still names `.git`.
         journal.created.push(".git".to_string());
@@ -1150,7 +1965,7 @@ fn run_steps(
         }
         let appended = match name {
             ".gitignore" => true,
-            _ => eol_missing > 0,
+            _ => eol_missing > 0 || attributes_by_choice,
         };
         if had && !ours && appended && !journal.modified.iter().any(|item| item == name) {
             journal.modified.push(name.to_string());
@@ -1242,6 +2057,9 @@ fn run_steps(
         sync_managed_block(project, &packages.sync_plan)?;
     }
     ensure_manifest_eol(project)?;
+    if apply_choices(project, choices)? {
+        report.steps.push("choices".to_string());
+    }
     let integrity = integrity::inspect_project(&git, integrity::default_large_file_bytes())?;
     if integrity.blocking {
         return Err(Error::Integrity(integrity.blocking_message()));
@@ -1302,6 +2120,26 @@ fn run_steps(
     report.steps.push("release".to_string());
     report.push = Some(pushed);
     Ok(())
+}
+
+/// Write the user's choices into `.gitignore` / `.gitattributes` (appended
+/// in marked blocks; a retry adds nothing twice). Returns whether a file
+/// changed.
+fn apply_choices(project: &Path, choices: &OnboardChoices) -> Result<bool> {
+    let mut changed = false;
+    if choices.append_gitignore_template {
+        changed |= append_gitignore_template(project)?;
+    }
+    if !choices.extra_ignore.is_empty() {
+        changed |= add_onboard_ignore(project, &choices.extra_ignore)?;
+    }
+    if choices.append_gitattributes_template {
+        changed |= append_gitattributes_template(project)?;
+    }
+    if !choices.extra_lfs.is_empty() {
+        changed |= add_onboard_lfs(project, &choices.extra_lfs)?;
+    }
+    Ok(changed)
 }
 
 fn server_repo(
