@@ -1043,6 +1043,49 @@ fn push_race_between_fetch_and_lock_conflict_records_release_pending_when_offlin
 }
 
 #[test]
+fn a_release_left_pending_by_a_conflict_is_retried_while_the_syncer_stays_paused() {
+    let world = World::pushed();
+    let b_dir = world.clone_peer("pc-b");
+    install_hook(&world.bare);
+    let t0 = Instant::now();
+    let mut b = syncer_for(&world, &b_dir, "pc-b", ID_B, t0);
+    let init = b.tick(at(t0, 11));
+    assert_eq!(init.ran, vec!["push"], "{init:?}");
+
+    let peer_oid = stage_peer_commit(
+        &world.a,
+        "Assets/note.txt",
+        "from pc-a
+",
+    );
+    fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+    fs::write(world.bare.join("fail-lock-delete"), "1").unwrap();
+
+    fs::write(
+        b_dir.join("Assets").join("note.txt"),
+        "from pc-b, longer
+",
+    )
+    .unwrap();
+    b.mark_dirty(at(t0, 20));
+    let hit = b.tick(at(t0, 31));
+    assert_eq!(b.status().state, "paused-conflict", "{hit:?}");
+    assert!(release_pending_on_disk(&b_dir));
+    assert!(remote_lock(&world.url).is_some());
+
+    // The server accepts the delete again; the paused syncer retries it.
+    fs::remove_file(world.bare.join("fail-lock-delete")).unwrap();
+    let later = b.tick(at(t0, 31 + 3600));
+    assert!(later.notices.is_empty(), "{later:?}");
+    assert_eq!(b.status().state, "paused-conflict", "{:?}", b.status());
+    assert!(
+        remote_lock(&world.url).is_none(),
+        "pending release not retried"
+    );
+    assert!(!release_pending_on_disk(&b_dir));
+}
+
+#[test]
 fn push_race_at_git_push_returns_behind_and_releases_temporary_lock() {
     let world = World::pushed();
     let b = world.clone_peer("pc-b");

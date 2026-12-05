@@ -1069,12 +1069,10 @@ impl Engine {
                 return Ok(report);
             }
             if div.ahead == 0 && !div.remote_missing {
+                // `confirm_lock` just proved the lock is ours, so a handed-off
+                // session lock is released here like the pre-lock idle path.
                 let persisted = self.load_persisted();
-                if report.lock_temporary
-                    && !persisted.session_lock
-                    && !persisted.session_handoff
-                    && !self.unity("lock-release")
-                {
+                if report.lock_temporary && !persisted.session_lock && !self.unity("lock-release") {
                     self.release_if_idle(&mut report)?;
                 }
                 report.git_push_attempted = false;
