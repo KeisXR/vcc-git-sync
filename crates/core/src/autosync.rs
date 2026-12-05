@@ -1175,6 +1175,23 @@ impl ProjectSyncer {
                 self.status.waiting_launch = false;
                 let reason = crate::service::launch_reason(&report);
                 self.apply_report(&report, now, tick);
+                if self.paused.is_some() {
+                    if self.waiting_for_auto_merge() {
+                        // Only a safe auto-merge put off: keep waiting, as
+                        // `poll_wait` does (DESIGN §10.1).
+                        let mut wait = wait;
+                        wait.known = None;
+                        self.wait = Some(wait);
+                        self.status.waiting_launch = true;
+                        self.show_waiting();
+                    } else {
+                        // The pause raises its own notice (conflict,
+                        // open-unsynced); one OS notification is enough.
+                        self.status.message =
+                            format!("{WAIT_LAUNCH_CANCELLED_TEXT}{}", self.status.message);
+                    }
+                    return;
+                }
                 if self.status.state == "idle" {
                     self.status.state = "error".to_string();
                 }
