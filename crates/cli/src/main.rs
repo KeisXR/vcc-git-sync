@@ -892,6 +892,7 @@ fn app_command(
                     token_server: conn.token.is_some().then(|| conn.url.clone()),
                     http_token: conn.token,
                     plain_http: conn.plain_http,
+                    choices: Default::default(),
                     fail_at: None,
                 },
                 conn.api.as_ref(),

@@ -50,8 +50,8 @@ use crate::identity::default_host;
 use crate::identity::identity_for;
 use crate::onboard::{
     self, check_new_folder, clone_project_with, copy_for_onboarding, list_server_projects,
-    prepare_for, prepare_with, CloneReport, CloneRequest, CloneToken, LocalProject, OnboardPlan,
-    OnboardReport, OnboardRequest, ServerListing,
+    prepare_with_choices, CloneReport, CloneRequest, CloneToken, LocalProject, OnboardChoices,
+    OnboardPlan, OnboardReport, OnboardRequest, ServerListing,
 };
 use crate::pathsafe::same_path;
 use crate::redact::remote_has_userinfo;
@@ -879,6 +879,18 @@ impl AppService {
         repo_name: Option<&str>,
         in_place: bool,
     ) -> Result<PlanView> {
+        self.onboard_plan_with_choices(path, repo_name, in_place, &OnboardChoices::default())
+    }
+
+    /// [`Self::onboard_plan_for`] with the fixes the user picked on the
+    /// screen, previewed as if they were already written. Writes nothing.
+    pub fn onboard_plan_with_choices(
+        &self,
+        path: &Path,
+        repo_name: Option<&str>,
+        in_place: bool,
+        choices: &OnboardChoices,
+    ) -> Result<PlanView> {
         let row = self.row_for(path)?;
         if row.onboard.is_empty() {
             return Err(Error::message(row.switch_reason));
@@ -890,12 +902,13 @@ impl AppService {
             ));
         }
         let (server_url, api) = self.open_api()?;
-        let plan = prepare_for(
+        let plan = prepare_with_choices(
             path,
             repo_name,
             api.as_ref(),
             self.unity_probe(path).as_ref(),
             in_place,
+            choices,
         )?;
         let suggested_dest = self
             .clone_root()
@@ -920,6 +933,19 @@ impl AppService {
     /// folder (DESIGN §22, 2026-12-02), imports it, then turns it on. The
     /// checks run again first; a stop there writes nothing.
     pub fn onboard_in_place(&self, path: &Path, repo_name: &str) -> Result<OnboardReport> {
+        self.onboard_in_place_with_choices(path, repo_name, &OnboardChoices::default())
+    }
+
+    /// [`Self::onboard_in_place`] that also writes the user's choices into
+    /// the folder's `.gitignore` / `.gitattributes` (appended, existing
+    /// lines kept) before the first commit.
+    pub fn onboard_in_place_with_choices(
+        &self,
+        path: &Path,
+        repo_name: &str,
+        choices: &OnboardChoices,
+    ) -> Result<OnboardReport> {
+        let choices = choices.normalized()?;
         let _busy = self.onboarding.try_lock().map_err(|_| Error::Busy)?;
         let row = self.row_for(path)?;
         if row.onboard != "copy" || !row.in_place {
@@ -936,6 +962,7 @@ impl AppService {
                 http_token: None,
                 token_server: None,
                 plain_http: Vec::new(),
+                choices,
                 fail_at: None,
             },
             api.as_ref(),
@@ -947,6 +974,18 @@ impl AppService {
     /// Import a sandbox (or continue a stopped import) after the user
     /// confirmed `repo_name`, then turn its switch on.
     pub fn onboard_run(&self, path: &Path, repo_name: &str) -> Result<OnboardReport> {
+        self.onboard_run_with_choices(path, repo_name, &OnboardChoices::default())
+    }
+
+    /// [`Self::onboard_run`] with the user's choices written before the
+    /// first commit.
+    pub fn onboard_run_with_choices(
+        &self,
+        path: &Path,
+        repo_name: &str,
+        choices: &OnboardChoices,
+    ) -> Result<OnboardReport> {
+        let choices = choices.normalized()?;
         let _busy = self.onboarding.try_lock().map_err(|_| Error::Busy)?;
         let row = self.row_for(path)?;
         if row.onboard != "onboard" && row.onboard != "retry" {
@@ -963,6 +1002,7 @@ impl AppService {
                 http_token: None,
                 token_server: None,
                 plain_http: Vec::new(),
+                choices,
                 fail_at: None,
             },
             api.as_ref(),
@@ -980,17 +1020,33 @@ impl AppService {
         dest: &Path,
         repo_name: &str,
     ) -> Result<OnboardReport> {
+        self.onboard_copy_with_choices(source, dest, repo_name, &OnboardChoices::default())
+    }
+
+    /// [`Self::onboard_copy`] with the user's choices. They are checked on
+    /// the original as a preview (nothing is written there) and written only
+    /// into the copy's `.gitignore` / `.gitattributes`.
+    pub fn onboard_copy_with_choices(
+        &self,
+        source: &Path,
+        dest: &Path,
+        repo_name: &str,
+        choices: &OnboardChoices,
+    ) -> Result<OnboardReport> {
+        let choices = choices.normalized()?;
         let _busy = self.onboarding.try_lock().map_err(|_| Error::Busy)?;
         let row = self.row_for(source)?;
         if row.onboard != "copy" {
             return Err(Error::message(row.switch_reason));
         }
         let (_, api) = self.open_api()?;
-        let plan = prepare_with(
+        let plan = prepare_with_choices(
             source,
             Some(repo_name),
             api.as_ref(),
             self.unity_probe(source).as_ref(),
+            false,
+            &choices,
         )?;
         if !plan.can_run {
             let status = if plan.name_taken.is_some() {
@@ -1040,6 +1096,7 @@ impl AppService {
                 http_token: None,
                 token_server: None,
                 plain_http: Vec::new(),
+                choices,
                 fail_at: None,
             },
             api.as_ref(),

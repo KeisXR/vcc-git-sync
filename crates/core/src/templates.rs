@@ -5,8 +5,11 @@
 //! Unity repo templates embedded from `templates/`.
 //!
 //! Existing `.gitignore` and `.gitattributes` files are left in place.
-//! The managed VPM block is the only region this module rewrites.
+//! The managed VPM block is the only region this module rewrites. The
+//! onboard helpers (rules the user picked on the confirmation screen) only
+//! append inside their own marked blocks.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -186,6 +189,360 @@ pub(crate) fn package_dir_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
 }
 
+// ---------------------------------------------------------------------------
+// Onboard remediation: rules the user chose on the confirmation screen.
+// Every helper below only appends to the end of `.gitignore` /
+// `.gitattributes`. Existing lines are never removed or rewritten.
+// ---------------------------------------------------------------------------
+
+pub const ONBOARD_LFS_START: &str = "# >>> vcc-git-sync onboard: lfs >>>";
+pub const ONBOARD_LFS_END: &str = "# <<< vcc-git-sync onboard: lfs <<<";
+pub const ONBOARD_IGNORE_START: &str = "# >>> vcc-git-sync onboard: ignore >>>";
+pub const ONBOARD_IGNORE_END: &str = "# <<< vcc-git-sync onboard: ignore <<<";
+pub const TEMPLATE_IGNORE_START: &str = "# >>> vcc-git-sync onboard: gitignore template >>>";
+pub const TEMPLATE_IGNORE_END: &str = "# <<< vcc-git-sync onboard: gitignore template <<<";
+pub const TEMPLATE_LFS_START: &str = "# >>> vcc-git-sync onboard: gitattributes template >>>";
+pub const TEMPLATE_LFS_END: &str = "# <<< vcc-git-sync onboard: gitattributes template <<<";
+
+const LFS_SUFFIX: &str = " filter=lfs diff=lfs merge=lfs -text";
+
+/// Top-level folders that must never be ignored or sent to LFS as a whole
+/// or in part (Git, this app, Unity settings, package manifests).
+const PROTECTED_TREES: &[&str] = &[".git", ".vcc-git-sync", "ProjectSettings", "Packages"];
+
+/// Check and normalize a path the user picked for "LFS に入れる" or "送らない".
+///
+/// `\` becomes `/`, a leading `./` is dropped, and a trailing `/` (a folder)
+/// is kept. Absolute paths, drive letters, control characters, `.` / `..`
+/// segments, and paths that would hide or redirect Git, this app's files,
+/// `ProjectSettings/`, `Packages/`, `.gitignore`, `.gitattributes`, or all of
+/// `Assets/` are refused. Paths below `Assets/` are allowed.
+pub fn normalize_choice_path(raw: &str) -> Result<String> {
+    let invalid = |why: &str| {
+        Error::message(format!(
+            "「{}」は指定できません（{why}）。",
+            raw.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect::<String>()
+        ))
+    };
+    let mut path = raw.replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_string();
+    }
+    if path.is_empty() || path == "/" {
+        return Err(invalid("空のパス"));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(invalid("制御文字や改行を含む"));
+    }
+    if path.starts_with('/') {
+        return Err(invalid("プロジェクトの中の相対パスにしてください"));
+    }
+    if path.contains(':') {
+        return Err(invalid("ドライブ名や : は使えません"));
+    }
+    let dir = path.ends_with('/');
+    let body = path.trim_end_matches('/');
+    if body.len() + 1 < path.len() {
+        return Err(invalid("末尾の / が重なっている"));
+    }
+    let segments: Vec<&str> = body.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err(invalid(". や .. や空の区切りは使えません"));
+    }
+    let first = segments[0];
+    if PROTECTED_TREES
+        .iter()
+        .any(|name| first.eq_ignore_ascii_case(name))
+    {
+        return Err(invalid(
+            "Git・同期・Unity の設定やパッケージの管理に使う場所",
+        ));
+    }
+    let last = segments[segments.len() - 1];
+    if last.eq_ignore_ascii_case(".gitignore") || last.eq_ignore_ascii_case(".gitattributes") {
+        return Err(invalid("同期の設定ファイル"));
+    }
+    if segments.len() == 1 && first.eq_ignore_ascii_case("Assets") {
+        return Err(invalid("Assets フォルダ全体は指定できません"));
+    }
+    Ok(if dir {
+        format!("{body}/")
+    } else {
+        body.to_string()
+    })
+}
+
+/// Escape `\ * ? [ ]` so Git reads them as plain characters.
+fn escape_glob(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The `.gitattributes` line that sends `path` (normalized) to LFS. A folder
+/// (`dir/`) covers everything below it.
+pub fn lfs_rule(path: &str) -> String {
+    let (body, dir) = match path.strip_suffix('/') {
+        Some(body) => (body, true),
+        None => (path, false),
+    };
+    let mut pattern = format!("/{}", escape_glob(body).replace(' ', "[[:space:]]"));
+    if dir {
+        pattern.push_str("/**");
+    }
+    format!("{pattern}{LFS_SUFFIX}")
+}
+
+fn ignore_pattern(body: &str, dir: bool) -> String {
+    let escaped = escape_glob(body);
+    let mut out = String::from("/");
+    if dir {
+        out.push_str(&escaped);
+        out.push('/');
+    } else {
+        let trimmed = escaped.trim_end_matches(' ');
+        out.push_str(trimmed);
+        for _ in 0..escaped.len() - trimmed.len() {
+            out.push_str("\\ ");
+        }
+    }
+    out
+}
+
+/// The `.gitignore` lines that keep `path` (normalized) out of Git. A path
+/// under `Assets/` also gets its `.meta` (a folder `Assets/A/B/` has its
+/// `.meta` at `Assets/A/B.meta`), so Unity's GUID pair leaves together.
+pub fn ignore_rules(path: &str) -> Vec<String> {
+    let (body, dir) = match path.strip_suffix('/') {
+        Some(body) => (body, true),
+        None => (path, false),
+    };
+    let mut out = vec![ignore_pattern(body, dir)];
+    let in_assets = body
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("Assets"))
+        && body.contains('/');
+    if in_assets && !body.to_ascii_lowercase().ends_with(".meta") {
+        out.push(ignore_pattern(&format!("{body}.meta"), false));
+    }
+    out
+}
+
+fn existing_lines(text: &str) -> HashSet<String> {
+    crate::strip_bom(text)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Non-comment rules of the embedded `.gitignore` that `existing` lacks.
+/// The managed VPM block is left to [`sync_managed_block`].
+pub fn gitignore_template_missing(existing: &str) -> Vec<String> {
+    let have = existing_lines(existing);
+    let mut out: Vec<String> = Vec::new();
+    let mut in_managed = false;
+    for line in GITIGNORE.lines() {
+        let line = line.trim();
+        if line == MANAGED_START {
+            in_managed = true;
+            continue;
+        }
+        if line == MANAGED_END {
+            in_managed = false;
+            continue;
+        }
+        if in_managed || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !have.contains(line) && !out.iter().any(|item| item == line) {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+/// LFS rules of the embedded `.gitattributes` whose pattern `existing` does
+/// not mention yet. A pattern the user already set (even to something else)
+/// is left to the user's line. `* text=auto` is never added to an existing
+/// file, so no other file's line endings change.
+pub fn gitattributes_template_missing(existing: &str) -> Vec<String> {
+    let patterns: HashSet<String> = crate::strip_bom(existing)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+        .collect();
+    GITATTRIBUTES
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("filter=lfs") && !line.starts_with('#'))
+        .filter(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|pattern| !patterns.contains(pattern))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Add `lines` inside the marked block of `text` (created at the end when
+/// absent). `None` when every line is already in the file.
+fn merge_block(text: &str, start: &str, end: &str, lines: &[String]) -> Option<String> {
+    let have = existing_lines(text);
+    let mut new_lines: Vec<&String> = Vec::new();
+    for line in lines {
+        if !have.contains(line.trim()) && !new_lines.contains(&line) {
+            new_lines.push(line);
+        }
+    }
+    if new_lines.is_empty() {
+        return None;
+    }
+    if let Some(begin) = text.find(start) {
+        if let Some(end_rel) = text[begin..].find(end) {
+            let insert_at = begin + end_rel;
+            let mut out = String::with_capacity(text.len() + 64);
+            out.push_str(&text[..insert_at]);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            for line in new_lines {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str(&text[insert_at..]);
+            return Some(out);
+        }
+    }
+    let mut out = text.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(start);
+    out.push('\n');
+    for line in new_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(end);
+    out.push('\n');
+    Some(out)
+}
+
+/// The user's choices applied to `.gitignore` text: the missing template
+/// rules (when asked) and the ignore rules for normalized `extra_ignore`.
+/// `None` when nothing would change.
+pub fn apply_gitignore_choices(
+    text: &str,
+    append_template: bool,
+    extra_ignore: &[String],
+) -> Option<String> {
+    let mut current = text.to_string();
+    let mut changed = false;
+    if append_template {
+        let missing = gitignore_template_missing(&current);
+        if let Some(next) = merge_block(
+            &current,
+            TEMPLATE_IGNORE_START,
+            TEMPLATE_IGNORE_END,
+            &missing,
+        ) {
+            current = next;
+            changed = true;
+        }
+    }
+    let rules: Vec<String> = extra_ignore
+        .iter()
+        .flat_map(|path| ignore_rules(path))
+        .collect();
+    if let Some(next) = merge_block(&current, ONBOARD_IGNORE_START, ONBOARD_IGNORE_END, &rules) {
+        current = next;
+        changed = true;
+    }
+    changed.then_some(current)
+}
+
+/// [`apply_gitignore_choices`] for `.gitattributes`.
+pub fn apply_gitattributes_choices(
+    text: &str,
+    append_template: bool,
+    extra_lfs: &[String],
+) -> Option<String> {
+    let mut current = text.to_string();
+    let mut changed = false;
+    if append_template {
+        let missing = gitattributes_template_missing(&current);
+        if let Some(next) = merge_block(&current, TEMPLATE_LFS_START, TEMPLATE_LFS_END, &missing) {
+            current = next;
+            changed = true;
+        }
+    }
+    let rules: Vec<String> = extra_lfs.iter().map(|path| lfs_rule(path)).collect();
+    if let Some(next) = merge_block(&current, ONBOARD_LFS_START, ONBOARD_LFS_END, &rules) {
+        current = next;
+        changed = true;
+    }
+    changed.then_some(current)
+}
+
+fn rewrite_with(path: &Path, base: &str, apply: impl Fn(&str) -> Option<String>) -> Result<bool> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => base.to_string(),
+        Err(err) => return Err(Error::io(path, err)),
+    };
+    match apply(&text) {
+        Some(next) => {
+            fs::write(path, next).map_err(|e| Error::io(path, e))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Append the missing standard rules of the embedded `.gitignore` to the
+/// project's `.gitignore` (created from the template when absent). Existing
+/// lines stay. Returns whether the file changed.
+pub fn append_gitignore_template(project: &Path) -> Result<bool> {
+    rewrite_with(&project.join(".gitignore"), GITIGNORE, |text| {
+        apply_gitignore_choices(text, true, &[])
+    })
+}
+
+/// Append the missing LFS rules of the embedded `.gitattributes` to the
+/// project's `.gitattributes` (created from the template when absent).
+pub fn append_gitattributes_template(project: &Path) -> Result<bool> {
+    rewrite_with(&project.join(".gitattributes"), GITATTRIBUTES, |text| {
+        apply_gitattributes_choices(text, true, &[])
+    })
+}
+
+/// Add LFS rules for normalized `paths` in the onboard block.
+pub fn add_onboard_lfs(project: &Path, paths: &[String]) -> Result<bool> {
+    rewrite_with(&project.join(".gitattributes"), GITATTRIBUTES, |text| {
+        apply_gitattributes_choices(text, false, paths)
+    })
+}
+
+/// Add ignore rules for normalized `paths` in the onboard block.
+pub fn add_onboard_ignore(project: &Path, paths: &[String]) -> Result<bool> {
+    rewrite_with(&project.join(".gitignore"), GITIGNORE, |text| {
+        apply_gitignore_choices(text, false, paths)
+    })
+}
+
 fn write_if_absent(path: &Path, contents: &str) -> Result<()> {
     if path.exists() {
         return Ok(());
@@ -275,5 +632,91 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         result.unwrap();
         assert_eq!(after, text.as_bytes(), "the BOM and the lines stay once");
+    }
+
+    #[test]
+    fn choice_paths_are_normalized_or_refused() {
+        assert_eq!(normalize_choice_path(r".\Assets\A\").unwrap(), "Assets/A/");
+        assert_eq!(
+            normalize_choice_path("./Tools/x.bin").unwrap(),
+            "Tools/x.bin"
+        );
+        for bad in [
+            "",
+            "/",
+            "/a",
+            "C:/a",
+            "a//b",
+            "a/./b",
+            "../a",
+            "a//",
+            "Assets",
+            "assets/",
+            "Packages",
+            "packages/x",
+            "ProjectSettings/x",
+            ".git",
+            ".GIT/x",
+            ".vcc-git-sync/project.json",
+            ".gitignore",
+            "x/.gitattributes",
+            "a\rb",
+            "a\tb",
+        ] {
+            assert!(normalize_choice_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rules_are_root_anchored_and_escaped() {
+        assert_eq!(
+            lfs_rule("Assets/My Big [1]*.bin"),
+            r"/Assets/My[[:space:]]Big[[:space:]]\[1\]\*.bin filter=lfs diff=lfs merge=lfs -text"
+        );
+        assert_eq!(
+            lfs_rule("Tools/"),
+            "/Tools/** filter=lfs diff=lfs merge=lfs -text"
+        );
+        assert_eq!(ignore_rules("Tools/"), ["/Tools/"]);
+        assert_eq!(ignore_rules("a?b "), [r"/a\?b\ "]);
+        assert_eq!(
+            ignore_rules("Assets/Foo/bar.bin"),
+            ["/Assets/Foo/bar.bin", "/Assets/Foo/bar.bin.meta"]
+        );
+        assert_eq!(
+            ignore_rules("Assets/Foo/Sub/"),
+            ["/Assets/Foo/Sub/", "/Assets/Foo/Sub.meta"]
+        );
+        assert_eq!(ignore_rules("Assets/x.meta"), ["/Assets/x.meta"]);
+    }
+
+    #[test]
+    fn choices_append_in_marked_blocks_once() {
+        let mine = "# mine\n*.bak\n/[Ll]ibrary/";
+        let once = apply_gitignore_choices(mine, true, &["Tools/".to_string()]).unwrap();
+        assert!(once.starts_with("# mine\n*.bak\n/[Ll]ibrary/\n"), "{once}");
+        assert_eq!(once.matches("/[Ll]ibrary/").count(), 1, "{once}");
+        assert!(once.contains("/[Tt]emp/\n"));
+        assert!(
+            !once.contains("/Packages/*"),
+            "the managed block is separate"
+        );
+        assert!(once.contains(ONBOARD_IGNORE_START) && once.contains(ONBOARD_IGNORE_END));
+        assert!(apply_gitignore_choices(&once, true, &["Tools/".to_string()]).is_none());
+        let twice = apply_gitignore_choices(&once, false, &["More/".to_string()]).unwrap();
+        assert_eq!(twice.matches(ONBOARD_IGNORE_START).count(), 1, "{twice}");
+        assert!(twice.contains("/Tools/\n/More/\n"), "{twice}");
+
+        let attrs = "*.png -filter\n";
+        let added = apply_gitattributes_choices(attrs, true, &["a.bin".to_string()]).unwrap();
+        assert!(added.starts_with(attrs));
+        assert!(
+            !added.contains("*.png filter=lfs"),
+            "the user's own pattern wins"
+        );
+        assert!(added.contains("*.fbx filter=lfs"));
+        assert!(!added.contains("* text=auto"));
+        assert!(added.contains("/a.bin filter=lfs"));
+        assert!(apply_gitattributes_choices(&added, true, &["a.bin".to_string()]).is_none());
     }
 }
