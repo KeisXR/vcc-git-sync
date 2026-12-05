@@ -1433,11 +1433,12 @@ impl ProjectSyncer {
                     );
                 } else {
                     let display = format_error_for_user(other, &text);
+                    let key = error_notice_key(other, &display);
                     self.status.state = "error".to_string();
                     self.status.message = display.clone();
                     self.announce(
                         NoticeKind::Error,
-                        &display,
+                        &key,
                         "同期できませんでした",
                         &display,
                         tick,
@@ -1672,6 +1673,54 @@ fn format_error_for_user(err: &Error, redacted_text: &str) -> String {
         ),
         _ => redacted_text.to_string(),
     }
+}
+
+/// Stable notice key for an error that reached [`ProjectSyncer::handle_error`].
+///
+/// Specific variants map to one key per error class. Umbrella variants
+/// (`Message`, `Safety`, `Integrity`, `Git`, `Io`, `IoBare`) distinguish
+/// different failure reasons by their redacted display text with runs of ASCII
+/// digits normalised to `#`, so retries whose counts move (such as free disk
+/// bytes) share one key while a different error class gets its own.
+fn error_notice_key(err: &Error, display: &str) -> String {
+    match err {
+        Error::UnityOpen { .. } => "unity-open".to_string(),
+        Error::UnityInterrupted { .. } => "unity-interrupted".to_string(),
+        Error::Busy => "busy".to_string(),
+        Error::Offline(_) => "offline".to_string(),
+        Error::LfsSend(_) => "lfs-send".to_string(),
+        Error::Incomplete(_) => "incomplete".to_string(),
+        Error::Diverged { .. } => "diverged".to_string(),
+        Error::LfsIncomplete { .. } => "lfs-incomplete".to_string(),
+        Error::RemoteHistory { .. } => "remote-history".to_string(),
+        Error::LockHeld { .. } => "lock-held".to_string(),
+        Error::Json(_) => "json".to_string(),
+        Error::Sqlite(_) => "sqlite".to_string(),
+        Error::Message(_) => format!("message:{}", normalize_numbers(display)),
+        Error::Safety(_) => format!("safety:{}", normalize_numbers(display)),
+        Error::Integrity(_) => format!("integrity:{}", normalize_numbers(display)),
+        Error::Git { .. } => format!("git:{}", normalize_numbers(display)),
+        Error::Io { source, .. } | Error::IoBare(source) => {
+            format!("io:{:?}:{}", source.kind(), normalize_numbers(display))
+        }
+    }
+}
+
+fn normalize_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_digits = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+            }
+        } else {
+            in_digits = false;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// A sign-in or repository cause in a stopped report's messages, with the
@@ -2310,6 +2359,165 @@ mod tests {
             "{lfs_err}"
         );
         assert!(lfs_err.contains("詳細: pointer left"), "{lfs_err}");
+    }
+
+    #[test]
+    fn error_notice_keys_are_stable_across_changing_numbers_and_distinct_by_class() {
+        let low_disk_a = Error::message("disk free 1900000000 is below the margin 2147483648");
+        let low_disk_b = Error::message("disk free 1899123456 is below the margin 2147483648");
+        let low_disk_text_a = format_error_for_user(&low_disk_a, &low_disk_a.to_string());
+        let low_disk_text_b = format_error_for_user(&low_disk_b, &low_disk_b.to_string());
+        let low_disk_key_a = error_notice_key(&low_disk_a, &low_disk_text_a);
+        let low_disk_key_b = error_notice_key(&low_disk_b, &low_disk_text_b);
+        assert_eq!(low_disk_key_a, "message:disk free # is below the margin #");
+        assert_eq!(low_disk_key_a, low_disk_key_b);
+
+        let detached = Error::message("push refused: HEAD is detached");
+        let detached_text = format_error_for_user(&detached, &detached.to_string());
+        assert_ne!(error_notice_key(&detached, &detached_text), low_disk_key_a);
+
+        let diverged_a = Error::Diverged {
+            ahead: 1,
+            behind: 2,
+        };
+        let diverged_b = Error::Diverged {
+            ahead: 5,
+            behind: 9,
+        };
+        assert_eq!(
+            error_notice_key(
+                &diverged_a,
+                &format_error_for_user(&diverged_a, &diverged_a.to_string())
+            ),
+            "diverged"
+        );
+        assert_eq!(
+            error_notice_key(
+                &diverged_b,
+                &format_error_for_user(&diverged_b, &diverged_b.to_string())
+            ),
+            "diverged"
+        );
+
+        let remote_a = Error::RemoteHistory {
+            remote_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        };
+        let remote_b = Error::RemoteHistory {
+            remote_oid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        };
+        assert_eq!(
+            error_notice_key(
+                &remote_a,
+                &format_error_for_user(&remote_a, &remote_a.to_string())
+            ),
+            "remote-history"
+        );
+        assert_eq!(
+            error_notice_key(
+                &remote_b,
+                &format_error_for_user(&remote_b, &remote_b.to_string())
+            ),
+            "remote-history"
+        );
+
+        let lfs_inc_a = Error::LfsIncomplete {
+            detail: "missing 10 bytes".to_string(),
+        };
+        let lfs_inc_b = Error::LfsIncomplete {
+            detail: "missing 999 bytes".to_string(),
+        };
+        assert_eq!(
+            error_notice_key(
+                &lfs_inc_a,
+                &format_error_for_user(&lfs_inc_a, &lfs_inc_a.to_string())
+            ),
+            "lfs-incomplete"
+        );
+        assert_eq!(
+            error_notice_key(
+                &lfs_inc_b,
+                &format_error_for_user(&lfs_inc_b, &lfs_inc_b.to_string())
+            ),
+            "lfs-incomplete"
+        );
+
+        let lfs_send_a = Error::LfsSend("attempt 1".to_string());
+        let lfs_send_b = Error::LfsSend("attempt 2".to_string());
+        assert_eq!(
+            error_notice_key(
+                &lfs_send_a,
+                &format_error_for_user(&lfs_send_a, &lfs_send_a.to_string())
+            ),
+            "lfs-send"
+        );
+        assert_eq!(
+            error_notice_key(
+                &lfs_send_b,
+                &format_error_for_user(&lfs_send_b, &lfs_send_b.to_string())
+            ),
+            "lfs-send"
+        );
+
+        let lock_a = Error::LockHeld {
+            detail: "pc-a 123".to_string(),
+        };
+        let lock_b = Error::LockHeld {
+            detail: "pc-b 456".to_string(),
+        };
+        assert_eq!(
+            error_notice_key(
+                &lock_a,
+                &format_error_for_user(&lock_a, &lock_a.to_string())
+            ),
+            "lock-held"
+        );
+        assert_eq!(
+            error_notice_key(
+                &lock_b,
+                &format_error_for_user(&lock_b, &lock_b.to_string())
+            ),
+            "lock-held"
+        );
+
+        let git_a = Error::Git {
+            status: 1,
+            output: "remote: quota free 1000 is below the margin 2147483648".to_string(),
+        };
+        let git_b = Error::Git {
+            status: 1,
+            output: "remote: quota free 2500 is below the margin 2147483648".to_string(),
+        };
+        let git_other = Error::Git {
+            status: 1,
+            output: "remote: branch protected".to_string(),
+        };
+        let git_key_a = error_notice_key(&git_a, &git_a.to_string());
+        let git_key_b = error_notice_key(&git_b, &git_b.to_string());
+        let git_key_other = error_notice_key(&git_other, &git_other.to_string());
+        assert_eq!(git_key_a, git_key_b);
+        assert_ne!(git_key_a, git_key_other);
+        assert_ne!(git_key_a, low_disk_key_a);
+
+        let io_perm_a = Error::io(
+            "MyWorld/Assets/a.asset",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied 1"),
+        );
+        let io_perm_b = Error::io(
+            "MyWorld/Assets/a.asset",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied 2"),
+        );
+        let io_other = Error::io(
+            "MyWorld/Assets/a.asset",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing 1"),
+        );
+        assert_eq!(
+            error_notice_key(&io_perm_a, &io_perm_a.to_string()),
+            error_notice_key(&io_perm_b, &io_perm_b.to_string())
+        );
+        assert_ne!(
+            error_notice_key(&io_perm_a, &io_perm_a.to_string()),
+            error_notice_key(&io_other, &io_other.to_string())
+        );
     }
 
     /// A fresh folder under the temp dir, removed when dropped.
