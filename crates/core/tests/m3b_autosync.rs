@@ -2699,6 +2699,61 @@ fn a_wait_for_launch_cancels_on_the_row_when_deferred_auto_merge_becomes_a_real_
 }
 
 #[test]
+fn a_wait_for_launch_that_finds_a_conflict_only_at_launch_says_so_on_the_row() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let stub = unity_stub(&w.tmp.path);
+    let store = AnnouncedNotices::new();
+    let mut b = w
+        .syncer(&w.b, ID_B, "pc-b", t0)
+        .with_timing(timing())
+        .with_announced(store.clone());
+    settle(&mut b, t0, 11);
+
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    put(
+        &w.b, "two.txt", "2
+",
+    );
+    b.mark_dirty(at(t0, 12));
+    assert_eq!(b.tick(at(t0, 23)).ran, vec!["push"]);
+    assert!(b.start_wait_launch(stub, Some("pc-a".to_string()), at(t0, 30)));
+
+    // PC-A changes the same file, sends it and lets go before PC-B looks
+    // again: PC-B finds the conflict only in the launch's own fetch.
+    put(
+        &w.a, "two.txt", "from a
+",
+    );
+    assert!(a.push().unwrap().pushed);
+    a.release_session_lock().unwrap();
+
+    let paused = b.tick(at(t0, 54));
+    assert!(paused.ran.contains(&"launch".to_string()), "{paused:?}");
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    assert_eq!(b.status().state, "paused-conflict", "{:?}", b.status());
+    assert!(!w.tmp.path.join("launched.txt").exists());
+    assert!(
+        !paused.notices.iter().any(|n| n.kind == NoticeKind::Error),
+        "the pause's own notice is enough; no second OS notification: {paused:?}"
+    );
+    assert!(
+        b.status().message.starts_with(WAIT_LAUNCH_CANCELLED_TEXT),
+        "{:?}",
+        b.status()
+    );
+    for secs in [70, 120, 180] {
+        assert!(b
+            .tick(at(t0, secs))
+            .notices
+            .iter()
+            .all(|n| n.kind != NoticeKind::Error));
+    }
+}
+
+#[test]
 fn a_wait_for_launch_survives_deferred_auto_merge_resolved_by_periodic_recheck() {
     let w = World::new();
     let t0 = Instant::now();
