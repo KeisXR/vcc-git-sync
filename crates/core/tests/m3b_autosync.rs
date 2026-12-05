@@ -2561,3 +2561,178 @@ fn the_row_carries_the_other_pcs_lock_oid_and_drops_it_when_free() {
     assert!(b.status().lock_owner.is_none(), "{:?}", b.status());
     assert!(b.status().lock_oid.is_none(), "{:?}", b.status());
 }
+
+#[test]
+fn a_wait_for_launch_survives_a_deferred_auto_merge_and_launches_once_merged() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let stub = unity_stub(&w.tmp.path);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+
+    // PC-A holds the session lock while PC-B also has an unsent local edit.
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    put(&w.b, "two.txt", "2\n");
+    b.mark_dirty(at(t0, 12));
+    let locked = b.tick(at(t0, 23));
+    assert_eq!(locked.ran, vec!["push"], "{locked:?}");
+    assert_eq!(b.status().state, "locked", "{:?}", b.status());
+
+    // User starts "終わったら起動" on PC-B.
+    assert!(b.start_wait_launch(stub.clone(), Some("pc-a".to_string()), at(t0, 30)));
+    assert_eq!(b.status().state, "waiting-launch");
+
+    // PC-A edits a different file and pushes while still holding the lock.
+    put(&w.a, "one.txt", "1\n");
+    assert!(a.push().unwrap().pushed);
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-a"));
+
+    // PC-B's push retry diverges and defers the safe auto-merge because the lock is busy.
+    // The wait must remain active.
+    let deferred = b.tick(at(t0, 54));
+    assert_eq!(deferred.ran, vec!["push"], "{deferred:?}");
+    assert!(deferred.notices.is_empty(), "{deferred:?}");
+    assert!(b.is_paused());
+    assert!(w.engine(&w.b, ID_B, "pc-b").auto_merge_waiting());
+    assert!(b.waiting_launch());
+    assert!(b.status().waiting_launch);
+    assert_eq!(b.status().state, "waiting-launch", "{:?}", b.status());
+
+    // Subsequent ticks while PC-A still holds the lock keep the wait alive.
+    for secs in [56, 60] {
+        let waiting = b.tick(at(t0, secs));
+        assert!(waiting.notices.is_empty(), "{waiting:?}");
+        assert!(b.waiting_launch());
+        assert!(b.status().waiting_launch);
+        assert_eq!(b.status().state, "waiting-launch", "{:?}", b.status());
+        assert!(!w.tmp.path.join("launched.txt").exists());
+    }
+
+    // PC-A closes and releases the lock; the next wait poll lands the auto-merge
+    // and launches Unity (well before next_pull at t0 + 114).
+    a.release_session_lock().unwrap();
+    let launched = b.tick(at(t0, 66));
+    assert_eq!(launched.ran, vec!["auto-merge", "launch"], "{launched:?}");
+    assert!(launched.notices.is_empty(), "{launched:?}");
+    assert!(!b.is_paused());
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    assert_eq!(b.status().state, "idle", "{:?}", b.status());
+    assert!(w.tmp.path.join("launched.txt").exists());
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+    assert!(w.b.join("Assets/one.txt").exists());
+    assert!(w.b.join("Assets/two.txt").exists());
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-b"));
+}
+
+#[test]
+fn a_wait_for_launch_cancels_with_a_notice_when_deferred_auto_merge_becomes_a_real_conflict() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let stub = unity_stub(&w.tmp.path);
+    let store = AnnouncedNotices::new();
+    let mut b = w
+        .syncer(&w.b, ID_B, "pc-b", t0)
+        .with_timing(timing())
+        .with_announced(store.clone());
+    settle(&mut b, t0, 11);
+
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    put(&w.b, "two.txt", "2\n");
+    b.mark_dirty(at(t0, 12));
+    assert_eq!(b.tick(at(t0, 23)).ran, vec!["push"]);
+    assert!(b.start_wait_launch(stub, Some("pc-a".to_string()), at(t0, 30)));
+
+    put(&w.a, "one.txt", "1\n");
+    assert!(a.push().unwrap().pushed);
+
+    // Deferred auto-merge while PC-A holds the lock keeps the wait.
+    let deferred = b.tick(at(t0, 54));
+    assert!(deferred.notices.is_empty(), "{deferred:?}");
+    assert!(b.waiting_launch());
+    assert_eq!(b.status().state, "waiting-launch");
+    let intermediate = b.tick(at(t0, 56));
+    assert!(intermediate.notices.is_empty(), "{intermediate:?}");
+    assert!(b.waiting_launch());
+
+    // Before releasing, PC-A also modifies the same file as PC-B.
+    put(&w.a, "two.txt", "from a\n");
+    assert!(a.push().unwrap().pushed);
+    a.release_session_lock().unwrap();
+
+    // Wait poll sees the lock free, retries the auto-merge, hits a real conflict,
+    // cancels the wait, and emits both Conflict and wait-launch cancellation notices.
+    let paused = b.tick(at(t0, 60));
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    assert!(b.is_paused());
+    assert!(!w.engine(&w.b, ID_B, "pc-b").auto_merge_waiting());
+    assert_eq!(b.status().state, "paused-conflict", "{:?}", b.status());
+    assert!(!w.tmp.path.join("launched.txt").exists());
+    assert!(
+        paused
+            .notices
+            .iter()
+            .any(|n| n.kind == NoticeKind::Conflict && n.key == "paused-conflict"),
+        "{paused:?}"
+    );
+    let cancel_notice = paused
+        .notices
+        .iter()
+        .find(|n| n.kind == NoticeKind::Error && n.key == "wait-launch")
+        .expect("wait-launch cancel notice");
+    assert!(
+        cancel_notice.title.contains("自動起動を中止"),
+        "{cancel_notice:?}"
+    );
+    assert!(
+        cancel_notice.message.contains("競合") && cancel_notice.message.contains("自動起動を中止"),
+        "{cancel_notice:?}"
+    );
+    assert_eq!(
+        store.last(&w.b),
+        Some((NoticeKind::Conflict, "paused-conflict".to_string()))
+    );
+
+    for secs in [70, 120, 180] {
+        assert!(b.tick(at(t0, secs)).notices.is_empty());
+    }
+}
+
+#[test]
+fn a_wait_for_launch_survives_deferred_auto_merge_resolved_by_periodic_recheck() {
+    let w = World::new();
+    let t0 = Instant::now();
+    let stub = unity_stub(&w.tmp.path);
+    let mut b = w.syncer(&w.b, ID_B, "pc-b", t0).with_timing(timing());
+    settle(&mut b, t0, 11);
+
+    let a = w.engine(&w.a, ID_A, "pc-a");
+    assert_eq!(a.acquire_session_lock().unwrap().state, "mine");
+    put(&w.b, "two.txt", "2\n");
+    b.mark_dirty(at(t0, 12));
+    assert_eq!(b.tick(at(t0, 23)).ran, vec!["push"]);
+    assert!(b.start_wait_launch(stub, Some("pc-a".to_string()), at(t0, 30)));
+
+    put(&w.a, "one.txt", "1\n");
+    assert!(a.push().unwrap().pushed);
+    assert_eq!(b.tick(at(t0, 54)).ran, vec!["push"]);
+    assert!(b.waiting_launch());
+    assert!(w.engine(&w.b, ID_B, "pc-b").auto_merge_waiting());
+
+    // PC-A releases the lock, and a wake forces recheck_pause before wait.next_poll (t0 + 59).
+    a.release_session_lock().unwrap();
+    b.wake();
+    let launched = b.tick(at(t0, 56));
+    assert_eq!(launched.ran, vec!["auto-merge", "launch"], "{launched:?}");
+    assert!(launched.notices.is_empty(), "{launched:?}");
+    assert!(!b.waiting_launch());
+    assert!(!b.status().waiting_launch);
+    assert!(w.tmp.path.join("launched.txt").exists());
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/one.txt"));
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/two.txt"));
+    assert_eq!(lock_host(&w.bare).as_deref(), Some("pc-b"));
+}
