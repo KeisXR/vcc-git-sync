@@ -1583,6 +1583,12 @@ impl ProjectSyncer {
 
     fn recheck_pause(&mut self, now: Instant, tick: &mut Tick) {
         if self.paused.as_deref() == Some("paused-conflict") {
+            // A temporary send lock whose release could not reach the server
+            // when the conflict paused: retry it here, since nothing else
+            // runs a release while the project stays paused (DESIGN §6.3).
+            if !self.unity_open_now() && crate::engine::release_pending_on_disk(&self.path) {
+                let _ = self.engine.retry_off_release();
+            }
             // A merge put off while Unity was open (or the lock was busy).
             match self.engine.retry_auto_merge() {
                 Ok(Some(done)) => {
