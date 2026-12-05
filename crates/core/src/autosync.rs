@@ -169,6 +169,10 @@ pub enum NoticeKind {
     PeerConflict,
 }
 
+/// Put before the pause text when a pending "終わったら起動" ends because
+/// the project paused for a reason the user must handle (DESIGN §10.1).
+pub const WAIT_LAUNCH_CANCELLED_TEXT: &str = "Unity の自動起動は中止しました。";
+
 const PEER_CONFLICT_TITLE: &str = "相手の PC で競合が起きました";
 
 /// How long the session lock and "終わったら起動" wait between steps
@@ -1057,30 +1061,16 @@ impl ProjectSyncer {
         true
     }
 
-    fn cancel_wait_for_pause(&mut self, paused: &str, tick: &mut Tick) {
+    fn cancel_wait_for_pause(&mut self, paused: &str, _tick: &mut Tick) {
         if self.wait.take().is_none() {
             return;
         }
         self.status.waiting_launch = false;
         self.show_paused(paused);
-        let message = if paused == "open-unsynced" {
-            "同期の途中で Unity が開かれたため、Unity の自動起動を中止しました。復帰の操作を選んでから、起動してください。"
-        } else if self.engine.session_lock_lost() {
-            "ロックを失って自動同期が一時停止したため、Unity の自動起動を中止しました。相手のPCの変更を確かめてから、対応を選んでください。"
-        } else {
-            "競合が起きて自動ではまとめられなかったため、Unity の自動起動を中止しました。ファイルごとにどちらを採用するか選んでから、起動してください。"
-        };
-        // One-shot notice for the cancelled wait; pushed directly so it
-        // does not replace the pause marker in `self.announced`.
-        tick.notices.push(SyncNotice {
-            project: self.name.clone(),
-            path: self.status.path.clone(),
-            kind: NoticeKind::Error,
-            key: "wait-launch".to_string(),
-            title: "Unity の自動起動を中止しました".to_string(),
-            message: message.to_string(),
-            at: now_rfc3339(),
-        });
+        // No notice of its own: the pause already raises its notice (conflict,
+        // lock lost, open-unsynced), and a second OS notification for the same
+        // moment would only interrupt. The row says the auto-open was dropped.
+        self.status.message = format!("{WAIT_LAUNCH_CANCELLED_TEXT}{}", self.status.message);
     }
 
     /// Check the remote lock for a pending "終わったら起動". Returns `true`

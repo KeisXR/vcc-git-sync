@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vcc_git_sync::autosync::{
     AnnouncedNotices, AutoSettings, NoticeKind, ProjectSyncer, SessionTiming, SyncHub, SyncNotice,
-    Tick,
+    Tick, WAIT_LAUNCH_CANCELLED_TEXT,
 };
 use vcc_git_sync::conflict::{self, Choice, Take};
 use vcc_git_sync::engine::{Engine, EngineOptions};
@@ -2628,7 +2628,7 @@ fn a_wait_for_launch_survives_a_deferred_auto_merge_and_launches_once_merged() {
 }
 
 #[test]
-fn a_wait_for_launch_cancels_with_a_notice_when_deferred_auto_merge_becomes_a_real_conflict() {
+fn a_wait_for_launch_cancels_on_the_row_when_deferred_auto_merge_becomes_a_real_conflict() {
     let w = World::new();
     let t0 = Instant::now();
     let stub = unity_stub(&w.tmp.path);
@@ -2664,7 +2664,7 @@ fn a_wait_for_launch_cancels_with_a_notice_when_deferred_auto_merge_becomes_a_re
     a.release_session_lock().unwrap();
 
     // Wait poll sees the lock free, retries the auto-merge, hits a real conflict,
-    // cancels the wait, and emits both Conflict and wait-launch cancellation notices.
+    // cancels the wait, says so on the row, and raises only the Conflict notice.
     let paused = b.tick(at(t0, 60));
     assert!(!b.waiting_launch());
     assert!(!b.status().waiting_launch);
@@ -2679,18 +2679,14 @@ fn a_wait_for_launch_cancels_with_a_notice_when_deferred_auto_merge_becomes_a_re
             .any(|n| n.kind == NoticeKind::Conflict && n.key == "paused-conflict"),
         "{paused:?}"
     );
-    let cancel_notice = paused
-        .notices
-        .iter()
-        .find(|n| n.kind == NoticeKind::Error && n.key == "wait-launch")
-        .expect("wait-launch cancel notice");
     assert!(
-        cancel_notice.title.contains("自動起動を中止"),
-        "{cancel_notice:?}"
+        !paused.notices.iter().any(|n| n.kind == NoticeKind::Error),
+        "the pause's own notice is enough; no second OS notification: {paused:?}"
     );
     assert!(
-        cancel_notice.message.contains("競合") && cancel_notice.message.contains("自動起動を中止"),
-        "{cancel_notice:?}"
+        b.status().message.starts_with(WAIT_LAUNCH_CANCELLED_TEXT),
+        "{:?}",
+        b.status()
     );
     assert_eq!(
         store.last(&w.b),
