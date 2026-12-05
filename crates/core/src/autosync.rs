@@ -169,6 +169,10 @@ pub enum NoticeKind {
     PeerConflict,
 }
 
+/// Put before the pause text when a pending "終わったら起動" ends because
+/// the project paused for a reason the user must handle (DESIGN §10.1).
+pub const WAIT_LAUNCH_CANCELLED_TEXT: &str = "Unity の自動起動は中止しました。";
+
 const PEER_CONFLICT_TITLE: &str = "相手の PC で競合が起きました";
 
 /// How long the session lock and "終わったら起動" wait between steps
@@ -465,8 +469,10 @@ impl ProjectSyncer {
     /// Cancelled by [`Self::cancel_wait_launch`], by Unity opening here, or
     /// when the syncer goes away (stop, switch-off).
     ///
-    /// Refused (`false`, nothing waits) while the project is paused: the
-    /// launch would refuse it too, and the row keeps showing the pause.
+    /// Refused (`false`, nothing waits) while the project is paused for a
+    /// real conflict or interrupted sync: the launch would refuse it too,
+    /// and the row keeps showing the pause. A deferred safe auto-merge is
+    /// allowed to wait.
     pub fn start_wait_launch(
         &mut self,
         editor: PathBuf,
@@ -474,10 +480,12 @@ impl ProjectSyncer {
         now: Instant,
     ) -> bool {
         if let Some(paused) = self.paused.clone() {
-            self.wait = None;
-            self.status.waiting_launch = false;
-            self.show_paused(&paused);
-            return false;
+            if !self.waiting_for_auto_merge() {
+                self.wait = None;
+                self.status.waiting_launch = false;
+                self.show_paused(&paused);
+                return false;
+            }
         }
         self.wait = Some(WaitLaunch {
             editor,
@@ -702,11 +710,11 @@ impl ProjectSyncer {
         }
         self.check_orphan_session(now);
         if self.wait.is_some() {
-            self.poll_wait(now, &mut tick);
+            let acted = self.poll_wait(now, &mut tick);
             if self.wait.is_some() {
                 self.show_waiting();
             }
-            if !tick.ran.is_empty() {
+            if acted || !tick.ran.is_empty() {
                 return tick;
             }
         }
@@ -722,6 +730,20 @@ impl ProjectSyncer {
             if woken || now >= self.next_pull {
                 self.next_pull = now + self.settings.pull_interval();
                 self.recheck_pause(now, &mut tick);
+            }
+            if self.paused.is_some() {
+                if !self.cancel_wait_if_paused(&mut tick) && self.wait.is_some() {
+                    self.show_waiting();
+                }
+            } else if let Some(wait) = self.wait.as_mut() {
+                // The deferred auto-merge (or external recovery) cleared the
+                // pause: check the lock and launch now instead of waiting
+                // for the next poll.
+                wait.next_poll = now;
+                let _ = self.poll_wait(now, &mut tick);
+                if self.wait.is_some() {
+                    self.show_waiting();
+                }
             }
             return tick;
         }
@@ -741,11 +763,13 @@ impl ProjectSyncer {
                 self.status.state = "waiting".to_string();
                 self.status.message =
                     "保存が落ち着くまで待っています（まとめて送ります）。".to_string();
+                self.show_waiting();
                 return tick;
             }
             tick.ran.push("push".to_string());
             let outcome = self.engine.push();
             self.handle(outcome, now, true, &mut tick);
+            self.cancel_wait_if_paused(&mut tick);
             self.show_waiting();
             return tick;
         }
@@ -753,6 +777,7 @@ impl ProjectSyncer {
             tick.ran.push("pull".to_string());
             let outcome = self.engine.pull();
             self.handle(outcome, now, false, &mut tick);
+            self.cancel_wait_if_paused(&mut tick);
         }
         self.show_waiting();
         tick
@@ -1016,27 +1041,58 @@ impl ProjectSyncer {
 
     // -- "終わったら起動" (DESIGN §10.1) -------------------------------------
 
-    fn poll_wait(&mut self, now: Instant, tick: &mut Tick) {
-        if let Some(paused) = self.paused.clone() {
-            // The launch would refuse a paused project; the pause says why.
-            self.wait = None;
-            self.status.waiting_launch = false;
-            self.show_paused(&paused);
+    /// The pause is only a safe auto-merge put off for a passing reason
+    /// (another PC's lock, offline backup branch, ...), not a real conflict
+    /// that waits for the user.
+    fn waiting_for_auto_merge(&self) -> bool {
+        self.paused.as_deref() == Some("paused-conflict") && self.engine.auto_merge_waiting()
+    }
+
+    /// End a pending wait-launch if the project is paused for a real reason
+    /// (not a deferred safe auto-merge), and say why through the notice log.
+    fn cancel_wait_if_paused(&mut self, tick: &mut Tick) -> bool {
+        let Some(paused) = self.paused.clone() else {
+            return false;
+        };
+        if self.waiting_for_auto_merge() {
+            return false;
+        }
+        self.cancel_wait_for_pause(&paused, tick);
+        true
+    }
+
+    fn cancel_wait_for_pause(&mut self, paused: &str, _tick: &mut Tick) {
+        if self.wait.take().is_none() {
             return;
         }
+        self.status.waiting_launch = false;
+        self.show_paused(paused);
+        // No notice of its own: the pause already raises its notice (conflict,
+        // lock lost, open-unsynced), and a second OS notification for the same
+        // moment would only interrupt. The row says the auto-open was dropped.
+        self.status.message = format!("{WAIT_LAUNCH_CANCELLED_TEXT}{}", self.status.message);
+    }
+
+    /// Check the remote lock for a pending "終わったら起動". Returns `true`
+    /// when this tick already handled the sync work (launched, or re-checked
+    /// a deferred auto-merge pause) and `tick` should return.
+    fn poll_wait(&mut self, now: Instant, tick: &mut Tick) -> bool {
+        if self.cancel_wait_if_paused(tick) {
+            return false;
+        }
         let Some(mut wait) = self.wait.take() else {
-            return;
+            return false;
         };
         if now < wait.next_poll {
             self.wait = Some(wait);
-            return;
+            return false;
         }
         wait.next_poll = now + self.timing.wait_launch_poll;
         let lock = match self.engine.peek_remote_lock(wait.known.as_deref()) {
             Ok(lock) => lock,
             Err(_) => {
                 self.wait = Some(wait);
-                return;
+                return false;
             }
         };
         match lock.state.as_str() {
@@ -1047,10 +1103,37 @@ impl ProjectSyncer {
                 wait.known = Some(lock.oid.clone());
                 self.show_lock_owner(&lock);
                 self.wait = Some(wait);
+                false
             }
-            "free" | "mine" | "off" => self.launch_now(wait, now, tick),
+            "free" | "mine" | "off" => {
+                if self.paused.is_some() {
+                    // The pause is a deferred safe auto-merge and the lock is
+                    // free now: finish the merge before launching.
+                    self.next_pull = now + self.settings.pull_interval();
+                    self.recheck_pause(now, tick);
+                    if self.paused.is_some() {
+                        self.wait = Some(wait);
+                        if !self.cancel_wait_if_paused(tick) {
+                            if let Some(wait) = self.wait.as_mut() {
+                                wait.known = None;
+                            }
+                        }
+                        return true;
+                    }
+                    if matches!(self.status.phase.as_str(), "locked" | "stale-suspected") {
+                        wait.known = None;
+                        self.wait = Some(wait);
+                        return true;
+                    }
+                }
+                self.launch_now(wait, now, tick);
+                true
+            }
             // `unchanged`, offline, unreadable: look again later.
-            _ => self.wait = Some(wait),
+            _ => {
+                self.wait = Some(wait);
+                false
+            }
         }
     }
 
@@ -1518,6 +1601,7 @@ impl ProjectSyncer {
                 && !self.unity_open_now()
                 && !self.engine.auto_merge_waiting()
             {
+                self.show_paused("paused-conflict");
                 self.announce_conflict(tick);
             }
         }
