@@ -1030,6 +1030,60 @@ impl Engine {
         if !self.confirm_lock(&mut report)? {
             return Ok(report);
         }
+        // Re-fetch after taking the lock so a peer push that finished before
+        // lock acquisition takes the normal behind / auto-merge / conflict path.
+        if self.options.engine_lock {
+            self.note_journal("push", "fetch", false)?;
+            let has_main = match self.repo.fetch_main() {
+                Ok(has_main) => has_main,
+                Err(err) => return self.offline_or_err(err, &mut report, true),
+            };
+            let div = self.divergence_known(has_main)?;
+            if div.remote_missing {
+                let n = self.unpushed_commits()?;
+                report.ahead = n;
+                report.unpushed = n;
+                report.behind = 0;
+            } else {
+                report.ahead = div.ahead;
+                report.behind = div.behind;
+            }
+            if div.ahead > 0 && div.behind > 0 {
+                return self.enter_conflict(&mut report);
+            }
+            if div.behind > 0 {
+                let persisted = self.load_persisted();
+                if report.lock_temporary
+                    && !persisted.session_lock
+                    && !persisted.session_handoff
+                    && !self.unity("lock-release")
+                {
+                    self.release_after_send(&mut report)?;
+                }
+                report.phase = "behind".to_string();
+                report
+                    .messages
+                    .push("リモートが進んでいる。main は push しない。".to_string());
+                self.clear_journal()?;
+                self.persist_from(&report, false, false)?;
+                return Ok(report);
+            }
+            if div.ahead == 0 && !div.remote_missing {
+                let persisted = self.load_persisted();
+                if report.lock_temporary
+                    && !persisted.session_lock
+                    && !persisted.session_handoff
+                    && !self.unity("lock-release")
+                {
+                    self.release_if_idle(&mut report)?;
+                }
+                report.git_push_attempted = false;
+                self.clear_journal()?;
+                self.finish_status(&mut report)?;
+                self.note_release_phase(&mut report)?;
+                return Ok(report);
+            }
+        }
         self.note_journal("push", "lfs-push", false)?;
         let _lfs_sent = match self.repo.lfs_push_ref("main") {
             Ok(sent) => sent,
@@ -1055,6 +1109,30 @@ impl Engine {
             .run_ok(&["push", "origin", "main:refs/heads/main"])
         {
             report.pushed = false;
+            if is_non_fast_forward_push(&err) {
+                if let Ok(true) = self.repo.fetch_main() {
+                    if let Ok((behind, ahead)) = self.repo.counts() {
+                        report.behind = behind;
+                        report.ahead = ahead;
+                    }
+                }
+                let persisted = self.load_persisted();
+                if self.options.engine_lock
+                    && report.lock_temporary
+                    && !persisted.session_lock
+                    && !persisted.session_handoff
+                    && !self.unity("lock-release")
+                {
+                    self.release_after_send(&mut report)?;
+                }
+                report.phase = "behind".to_string();
+                report
+                    .messages
+                    .push("リモートが進んでいる。main は push しない。".to_string());
+                self.clear_journal()?;
+                self.persist_from(&report, false, false)?;
+                return Ok(report);
+            }
             return self.offline_or_err(err, &mut report, true);
         }
         report.pushed = true;
@@ -1414,8 +1492,20 @@ impl Engine {
         // be merged, and only when they touched different files.
         self.persist_from(report, false, false)?;
         self.clear_journal()?;
+        let release_pending_before = report.release_pending;
         if let Some(done) = self.try_auto_merge(report)? {
             return Ok(done);
+        }
+        let went_pending_in_merge = !release_pending_before && report.release_pending;
+        let persisted = self.load_persisted();
+        if self.options.engine_lock
+            && report.lock_temporary
+            && !went_pending_in_merge
+            && !persisted.session_lock
+            && !persisted.session_handoff
+            && !self.unity("lock-release")
+        {
+            self.release_after_send(report)?;
         }
         report
             .messages
@@ -3561,6 +3651,28 @@ fn format_name_status(text: &str) -> String {
     out
 }
 
+fn is_non_fast_forward_push(err: &Error) -> bool {
+    let Error::Git { output, .. } = err else {
+        return false;
+    };
+    output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        let rejected = lower.contains("! [rejected]") || lower.contains("! [remote rejected]");
+        if rejected
+            && (lower.contains("(fetch first)")
+                || lower.contains("(non-fast-forward)")
+                || lower.contains("(incorrect old value provided)")
+                || lower.contains("(先にフェッチ")
+                || lower.contains("(早送りできません)"))
+        {
+            return true;
+        }
+        (lower.contains("cannot lock ref 'refs/heads/main': is at ")
+            && lower.contains(" but expected "))
+            || lower.contains("cannot lock ref 'refs/heads/main': reference already exists")
+    })
+}
+
 fn offline_text(err: &Error) -> bool {
     let text = err.to_string().to_ascii_lowercase();
     [
@@ -3711,5 +3823,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(object[0].take, "remote");
+    }
+
+    #[test]
+    fn non_fast_forward_push_matches_rejections_only() {
+        let git_err = |text: &str| crate::Error::Git {
+            status: 1,
+            output: text.to_string(),
+        };
+        for raw in [
+            "stderr: ! [rejected]        main -> main (fetch first)",
+            "stderr: ! [rejected]        main -> main (non-fast-forward)",
+            "stderr: ! [remote rejected] main -> main (non-fast-forward)",
+            "stderr: ! [remote rejected] main -> main (incorrect old value provided)",
+            "stderr: remote: error: cannot lock ref 'refs/heads/main': is at 0123456789abcdef0123456789abcdef01234567 but expected 89abcdef0123456789abcdef0123456789abcdef",
+            "stderr: remote: error: cannot lock ref 'refs/heads/main': reference already exists",
+            "stderr: ! [rejected]        main -> main (先にフェッチしてください)",
+            "stderr: ! [rejected]        main -> main (早送りできません)",
+        ] {
+            assert!(super::is_non_fast_forward_push(&git_err(raw)), "{raw}");
+        }
+        for raw in [
+            "stderr: fatal: Authentication failed for 'https://forgejo.example.test/alice/p.git/'",
+            "stderr: fatal: could not read from remote repository",
+            "stderr: ! [remote rejected] main -> main (pre-receive hook declined)",
+            "stderr: ! [remote rejected] main -> main (protected branch hook declined)",
+            "stderr: remote: server policy rejected\n ! [remote rejected] main -> main (hook declined)",
+            "stderr: remote: please fetch first before retrying",
+            "stderr: error: cannot lock ref 'refs/heads/main': Unable to create '/tmp/remote.git/refs/heads/main.lock': File exists.",
+        ] {
+            assert!(!super::is_non_fast_forward_push(&git_err(raw)), "{raw}");
+        }
+        assert!(!super::is_non_fast_forward_push(&crate::Error::Message(
+            "! [rejected] main -> main (fetch first)".to_string(),
+        )));
     }
 }

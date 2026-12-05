@@ -16,10 +16,13 @@ use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use vcc_git_sync::engine::{Engine, EngineOptions, EngineReport};
+use vcc_git_sync::autosync::{AutoSettings, NoticeKind, ProjectSyncer};
+use vcc_git_sync::engine::{
+    release_pending_on_disk, Engine, EngineOptions, EngineReport, RecoverChoice,
+};
 use vcc_git_sync::git_ops::{init_repository, LockIdentity, Repo};
 use vcc_git_sync::sandbox::{mark_existing_sandbox, sandbox_copy};
 
@@ -36,13 +39,34 @@ present() {
   fi
   return 1
 }
+flag_path() {
+  if [ -n "$GIT_DIR" ] && [ -f "$GIT_DIR/$1" ]; then
+    printf '%s\n' "$GIT_DIR/$1"
+    return 0
+  elif [ -f "./$1" ]; then
+    printf '%s\n' "./$1"
+    return 0
+  fi
+  return 1
+}
 if [ "$ref" = "refs/heads/main" ] && present fail-main; then
   echo "could not read from remote repository" >&2
+  exit 1
+fi
+if [ "$ref" = "refs/heads/main" ] && present reject-main-policy; then
+  echo "server policy rejected" >&2
   exit 1
 fi
 if [ "$ref" = "refs/vcc-git-sync/lock" ] && present reject-lock; then
   echo "custom ref rejected" >&2
   exit 1
+fi
+if [ "$ref" = "refs/vcc-git-sync/lock" ]; then
+  if f=$(flag_path advance-main-on-lock); then
+    target=$(tr -d '\r\n' < "$f")
+    rm -f "$f"
+    git update-ref refs/heads/main "$target"
+  fi
 fi
 zeros40="0000000000000000000000000000000000000000"
 zeros64="0000000000000000000000000000000000000000000000000000000000000000"
@@ -847,4 +871,442 @@ fn poison_lock_state(repo: &Path, state: &str, oid: &str) {
     value["lock_state"] = serde_json::Value::String(state.to_string());
     value["lock_oid"] = serde_json::Value::String(oid.to_string());
     fs::write(path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+}
+
+fn read_state_json(repo: &Path) -> serde_json::Value {
+    let path = repo.join(".git").join("vcc-git-sync").join("state.json");
+    let text = fs::read_to_string(&path).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn install_pre_push_advance(clone: &Path, bare: &Path, flag: &Path) {
+    let hooks = clone.join(".git").join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let path = hooks.join("pre-push");
+    let bare_s = bare.display().to_string().replace('\\', "/");
+    let flag_s = flag.display().to_string().replace('\\', "/");
+    let script = format!(
+        "#!/bin/sh\n\
+         flag=\"{flag_s}\"\n\
+         if [ -f \"$flag\" ]; then\n\
+           target=$(tr -d '\\r\\n' < \"$flag\")\n\
+           rm -f \"$flag\"\n\
+           git --git-dir=\"{bare_s}\" update-ref refs/heads/main \"$target\"\n\
+         fi\n\
+         exit 0\n"
+    );
+    fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn fake_guid(name: &str) -> String {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for byte in name.bytes() {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    format!("{hash:032x}")
+}
+
+fn stage_peer_commit(dir: &Path, file: &str, body: &str) -> String {
+    if file == "Assets/note.txt" {
+        fs::write(dir.join(file), body).unwrap();
+    } else {
+        fs::write(dir.join("Assets").join(file), body).unwrap();
+        fs::write(
+            dir.join("Assets").join(format!("{file}.meta")),
+            format!("guid: {}\n", fake_guid(file)),
+        )
+        .unwrap();
+    }
+    git_ok(dir, &["add", "-A"]);
+    git_ok(
+        dir,
+        &[
+            "-c",
+            "user.name=pc-a",
+            "-c",
+            "user.email=pc-a@example.test",
+            "commit",
+            "-m",
+            "auto: pc-a 20261205T000000Z (+1/-0 files)",
+        ],
+    );
+    git_ok(dir, &["push", "origin", "main:refs/heads/peer-pending"]);
+    rev(dir, "HEAD")
+}
+
+fn syncer_for(world: &World, path: &Path, host: &str, id: &str, now: Instant) -> ProjectSyncer {
+    let options = EngineOptions::new(&world.url, id, host)
+        .disk_margin_bytes(0)
+        .vrc_get(world.missing_vrc().display().to_string())
+        .engine_lock(true)
+        .stale_after_ms(STALE);
+    let settings = AutoSettings {
+        debounce_seconds: 10,
+        pull_interval_seconds: 60,
+        retry_seconds: 30,
+        ..AutoSettings::default()
+    };
+    ProjectSyncer::new(path, options, settings, now).unwrap()
+}
+
+fn at(base: Instant, secs: u64) -> Instant {
+    base + Duration::from_secs(secs)
+}
+
+#[test]
+fn push_race_between_fetch_and_lock_conflict_releases_temporary_lock() {
+    let world = World::pushed();
+    let b = world.clone_peer("pc-b");
+    install_hook(&world.bare);
+
+    let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+    fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+
+    fs::write(b.join("Assets").join("note.txt"), "from pc-b\n").unwrap();
+    let report = world.push_locked(&b, "pc-b", ID_B);
+    assert_eq!(report.phase, "paused-conflict", "{report:?}");
+    assert!(!report.git_push_attempted, "{report:?}");
+    assert!(report.conflict_pushed, "{report:?}");
+    assert_eq!(report.lock_state, "free", "{report:?}");
+    assert!(remote_lock(&world.url).is_none(), "temporary lock leaked");
+    let joined = report.messages.join("\n").to_ascii_lowercase();
+    assert!(!joined.contains("fetch first"), "{report:?}");
+    assert!(!joined.contains("non-fast-forward"), "{report:?}");
+    assert!(!joined.contains("failed to push"), "{report:?}");
+}
+
+#[test]
+fn push_race_between_fetch_and_lock_disjoint_auto_merges_and_releases_lock() {
+    let world = World::pushed();
+    let b = world.clone_peer("pc-b");
+    install_hook(&world.bare);
+
+    let peer_oid = stage_peer_commit(&world.a, "from-a.txt", "alpha\n");
+    fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+
+    fs::write(b.join("Assets").join("from-b.txt"), "beta\n").unwrap();
+    fs::write(
+        b.join("Assets").join("from-b.txt.meta"),
+        format!("guid: {}\n", fake_guid("from-b.txt")),
+    )
+    .unwrap();
+    let report = world.push_locked(&b, "pc-b", ID_B);
+    assert_eq!(report.phase, "synced", "{report:?}");
+    assert!(report.auto_merged, "{report:?}");
+    assert!(report.pushed, "{report:?}");
+    assert!(bare_has(&world.bare, "refs/heads/main:Assets/from-a.txt"));
+    assert!(bare_has(&world.bare, "refs/heads/main:Assets/from-b.txt"));
+    assert!(remote_lock(&world.url).is_none(), "temporary lock leaked");
+}
+
+#[test]
+fn push_race_between_fetch_and_lock_conflict_records_release_pending_when_offline() {
+    let world = World::pushed();
+    let b = world.clone_peer("pc-b");
+    install_hook(&world.bare);
+
+    let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+    fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+    fs::write(world.bare.join("fail-lock-delete"), "1").unwrap();
+
+    fs::write(b.join("Assets").join("note.txt"), "from pc-b\n").unwrap();
+    let report = world.push_locked(&b, "pc-b", ID_B);
+    assert_eq!(report.phase, "paused-conflict", "{report:?}");
+    assert!(report.release_pending, "{report:?}");
+    assert!(!report.release_oid.is_empty(), "{report:?}");
+    assert!(report.lock_temporary, "{report:?}");
+    assert!(release_pending_on_disk(&b));
+
+    let state = read_state_json(&b);
+    assert_eq!(state["release_pending"], true, "{state}");
+    assert_eq!(state["lock_temporary"], true, "{state}");
+    assert_eq!(state["release_oid"], report.release_oid.as_str(), "{state}");
+    assert_eq!(
+        remote_lock(&world.url).as_deref(),
+        Some(report.release_oid.as_str())
+    );
+
+    fs::remove_file(world.bare.join("fail-lock-delete")).unwrap();
+    let retried = world
+        .engine(&b, "pc-b", ID_B, true, STALE)
+        .retry_off_release()
+        .unwrap();
+    assert_eq!(retried.lock_state, "free", "{retried:?}");
+    assert!(remote_lock(&world.url).is_none());
+    assert!(!release_pending_on_disk(&b));
+}
+
+#[test]
+fn push_race_at_git_push_returns_behind_and_releases_temporary_lock() {
+    let world = World::pushed();
+    let b = world.clone_peer("pc-b");
+    let flag = world.bare.join("advance-main-on-push");
+
+    let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+    fs::write(&flag, &peer_oid).unwrap();
+    install_pre_push_advance(&b, &world.bare, &flag);
+
+    fs::write(b.join("Assets").join("note.txt"), "from pc-b\n").unwrap();
+    let report = world.push_locked(&b, "pc-b", ID_B);
+    assert_eq!(report.phase, "behind", "{report:?}");
+    assert!(!report.pushed, "{report:?}");
+    assert_eq!(report.lock_state, "free", "{report:?}");
+    assert!(remote_lock(&world.url).is_none(), "temporary lock leaked");
+    let joined = report.messages.join("\n").to_ascii_lowercase();
+    assert!(!joined.contains("rejected"), "{report:?}");
+    assert!(!joined.contains("cannot lock ref"), "{report:?}");
+    assert!(!joined.contains("fetch first"), "{report:?}");
+    assert!(!joined.contains("incorrect old value"), "{report:?}");
+
+    let pulled = world.engine(&b, "pc-b", ID_B, true, STALE).pull().unwrap();
+    assert_eq!(pulled.phase, "paused-conflict", "{pulled:?}");
+    assert!(pulled.conflict_pushed, "{pulled:?}");
+    assert!(remote_lock(&world.url).is_none());
+
+    // Non-NFF push rejection keeps the existing Err behavior unchanged.
+    let policy_world = World::pushed();
+    let pb = policy_world.clone_peer("pc-b");
+    install_hook(&policy_world.bare);
+    fs::write(policy_world.bare.join("reject-main-policy"), "1").unwrap();
+    fs::write(pb.join("Assets").join("note.txt"), "policy reject\n").unwrap();
+    let err = policy_world.engine(&pb, "pc-b", ID_B, true, STALE).push();
+    assert!(err.is_err(), "{err:?}");
+}
+
+#[test]
+fn push_race_via_autosync_handles_conflict_and_auto_merge_without_error_notice() {
+    // Subcase A: update hook race with conflicting edit -> Conflict notice, no Error, lock freed.
+    {
+        let world = World::pushed();
+        let b_dir = world.clone_peer("pc-b");
+        install_hook(&world.bare);
+        let t0 = Instant::now();
+        let mut b = syncer_for(&world, &b_dir, "pc-b", ID_B, t0);
+        let init = b.tick(at(t0, 11));
+        assert_eq!(init.ran, vec!["push"], "{init:?}");
+        assert_eq!(b.status().phase, "synced", "{:?}", b.status());
+
+        let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+        fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+
+        fs::write(b_dir.join("Assets").join("note.txt"), "from pc-b, longer\n").unwrap();
+        b.mark_dirty(at(t0, 20));
+        let hit = b.tick(at(t0, 31));
+        let kinds: Vec<NoticeKind> = hit.notices.iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, vec![NoticeKind::Conflict], "{hit:?}");
+        assert_eq!(b.status().state, "paused-conflict", "{:?}", b.status());
+        let msg = hit.notices[0].message.to_ascii_lowercase();
+        assert!(!msg.contains("fetch first"), "{hit:?}");
+        assert!(!msg.contains("non-fast-forward"), "{hit:?}");
+        assert!(remote_lock(&world.url).is_none(), "temporary lock leaked");
+
+        let again = b.tick(at(t0, 120));
+        assert!(again.notices.is_empty(), "{again:?}");
+        assert!(remote_lock(&world.url).is_none(), "lock must stay free");
+    }
+
+    // Subcase B: pre-push race with conflicting edit -> push then pull -> Conflict notice, no Error.
+    {
+        let world = World::pushed();
+        let b_dir = world.clone_peer("pc-b");
+        let t0 = Instant::now();
+        let mut b = syncer_for(&world, &b_dir, "pc-b", ID_B, t0);
+        let init = b.tick(at(t0, 11));
+        assert_eq!(init.ran, vec!["push"], "{init:?}");
+        assert_eq!(b.status().phase, "synced", "{:?}", b.status());
+
+        let flag = world.bare.join("advance-main-on-push");
+        let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+        fs::write(&flag, &peer_oid).unwrap();
+        install_pre_push_advance(&b_dir, &world.bare, &flag);
+
+        fs::write(b_dir.join("Assets").join("note.txt"), "from pc-b, longer\n").unwrap();
+        b.mark_dirty(at(t0, 20));
+        let hit = b.tick(at(t0, 31));
+        assert_eq!(hit.ran, vec!["push", "pull"], "{hit:?}");
+        let kinds: Vec<NoticeKind> = hit.notices.iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, vec![NoticeKind::Conflict], "{hit:?}");
+        assert_eq!(b.status().state, "paused-conflict", "{:?}", b.status());
+        let msg = hit.notices[0].message.to_ascii_lowercase();
+        assert!(!msg.contains("rejected"), "{hit:?}");
+        assert!(!msg.contains("cannot lock ref"), "{hit:?}");
+        assert!(!msg.contains("fetch first"), "{hit:?}");
+        assert!(remote_lock(&world.url).is_none(), "temporary lock leaked");
+    }
+
+    // Subcase C: pre-push race with disjoint edits -> quiet auto-merge, no Error notice, lock freed.
+    {
+        let world = World::pushed();
+        let b_dir = world.clone_peer("pc-b");
+        let t0 = Instant::now();
+        let mut b = syncer_for(&world, &b_dir, "pc-b", ID_B, t0);
+        let init = b.tick(at(t0, 11));
+        assert_eq!(init.ran, vec!["push"], "{init:?}");
+        assert_eq!(b.status().phase, "synced", "{:?}", b.status());
+
+        let flag = world.bare.join("advance-main-on-push");
+        let peer_oid = stage_peer_commit(&world.a, "from-a.txt", "alpha\n");
+        fs::write(&flag, &peer_oid).unwrap();
+        install_pre_push_advance(&b_dir, &world.bare, &flag);
+
+        fs::write(b_dir.join("Assets").join("from-b.txt"), "beta\n").unwrap();
+        fs::write(
+            b_dir.join("Assets").join("from-b.txt.meta"),
+            format!("guid: {}\n", fake_guid("from-b.txt")),
+        )
+        .unwrap();
+        b.mark_dirty(at(t0, 20));
+        let hit = b.tick(at(t0, 31));
+        assert!(hit.notices.is_empty(), "{hit:?}");
+        assert_eq!(b.status().state, "idle", "{:?}", b.status());
+        assert!(bare_has(&world.bare, "refs/heads/main:Assets/from-a.txt"));
+        assert!(bare_has(&world.bare, "refs/heads/main:Assets/from-b.txt"));
+        assert!(remote_lock(&world.url).is_none(), "temporary lock leaked");
+    }
+}
+
+#[test]
+fn push_race_keeps_unity_session_lock_and_leaves_session_handoff_for_lock_lost() {
+    // 1. Unity session lock (session_lock == true) stays held during post-lock re-fetch conflict race.
+    {
+        let world = World::pushed();
+        let b = world.clone_peer("pc-b");
+        install_hook(&world.bare);
+
+        let b_engine = world.engine(&b, "pc-b", ID_B, true, STALE);
+        assert_eq!(b_engine.acquire_session_lock().unwrap().state, "mine");
+
+        let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+        fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+
+        fs::write(b.join("Assets").join("note.txt"), "from pc-b\n").unwrap();
+        let conflict = b_engine.push().unwrap();
+        assert_eq!(conflict.phase, "paused-conflict", "{conflict:?}");
+        assert!(remote_lock(&world.url).is_some(), "session lock dropped");
+        assert_eq!(lock_owner(&world.bare), ID_B);
+        assert!(b_engine.session_lock_held());
+    }
+
+    // 2. Unity session lock (session_lock == true) stays held during pre-push race.
+    {
+        let world = World::pushed();
+        let b = world.clone_peer("pc-b");
+        let b_engine = world.engine(&b, "pc-b", ID_B, true, STALE);
+        assert_eq!(b_engine.acquire_session_lock().unwrap().state, "mine");
+
+        let flag = world.bare.join("advance-main-on-push");
+        let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+        fs::write(&flag, &peer_oid).unwrap();
+        install_pre_push_advance(&b, &world.bare, &flag);
+
+        fs::write(b.join("Assets").join("note.txt"), "from pc-b\n").unwrap();
+        let behind = b_engine.push().unwrap();
+        assert_eq!(behind.phase, "behind", "{behind:?}");
+        assert!(remote_lock(&world.url).is_some(), "session lock dropped");
+        assert_eq!(lock_owner(&world.bare), ID_B);
+        assert!(b_engine.session_lock_held());
+    }
+
+    // 3. Unity opens right before release (unity_probe("lock-release")) -> lock is NOT released.
+    {
+        let world = World::pushed();
+        let b = world.clone_peer("pc-b");
+        install_hook(&world.bare);
+
+        let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+        fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+
+        fs::write(b.join("Assets").join("note.txt"), "from pc-b\n").unwrap();
+        let b_engine = Engine::open(
+            &b,
+            EngineOptions::new(&world.url, ID_B, "pc-b")
+                .disk_margin_bytes(0)
+                .vrc_get(world.missing_vrc().display().to_string())
+                .engine_lock(true)
+                .stale_after_ms(STALE)
+                .unity_probe(Arc::new(|step: &str| step == "lock-release")),
+        )
+        .unwrap();
+        let conflict = b_engine.push().unwrap();
+        assert_eq!(conflict.phase, "paused-conflict", "{conflict:?}");
+        assert!(
+            remote_lock(&world.url).is_some(),
+            "lock released while Unity open"
+        );
+        assert_eq!(lock_owner(&world.bare), ID_B);
+    }
+
+    // 4. session_handoff == true is preserved on post-lock re-fetch conflict race, keeping §6.3 lock-lost detection intact.
+    {
+        let world = World::pushed();
+        let b = world.clone_peer("pc-b");
+        install_hook(&world.bare);
+
+        let b_engine = world.engine(&b, "pc-b", ID_B, true, STALE);
+        assert_eq!(b_engine.acquire_session_lock().unwrap().state, "mine");
+        assert!(b_engine.end_session_lock().unwrap());
+
+        let peer_oid = stage_peer_commit(&world.a, "Assets/note.txt", "from pc-a\n");
+        fs::write(world.bare.join("advance-main-on-lock"), &peer_oid).unwrap();
+
+        fs::write(b.join("Assets").join("note.txt"), "from pc-b\n").unwrap();
+        let conflict = b_engine.push().unwrap();
+        assert_eq!(conflict.phase, "paused-conflict", "{conflict:?}");
+        let held = remote_lock(&world.url).expect("handoff lock should stay held");
+        assert_eq!(lock_owner(&world.bare), ID_B);
+        let state = read_state_json(&b);
+        assert_eq!(state["session_handoff"], true, "{state}");
+        assert_eq!(state["session_lock_lost"], false, "{state}");
+
+        let eager_a = world.engine(&world.a, "pc-a", ID_A, true, -1);
+        assert_eq!(eager_a.takeover_stale_lock(&held).unwrap().state, "mine");
+
+        let recovered = b_engine
+            .recover_with(
+                RecoverChoice::PerFile,
+                true,
+                Some(r#"{"choices":[{"path":"Assets/note.txt","take":"local"}]}"#),
+            )
+            .unwrap();
+        assert_eq!(recovered.phase, "lock-lost", "{recovered:?}");
+        assert!(b_engine.session_lock_lost());
+    }
+
+    // 5. session_handoff == true is preserved on pre-push race, keeping §6.3 lock-lost detection intact.
+    {
+        let world = World::pushed();
+        let b = world.clone_peer("pc-b");
+        let b_engine = world.engine(&b, "pc-b", ID_B, true, STALE);
+        assert_eq!(b_engine.acquire_session_lock().unwrap().state, "mine");
+        assert!(b_engine.end_session_lock().unwrap());
+
+        let flag = world.bare.join("advance-main-on-push");
+        let peer_oid = stage_peer_commit(&world.a, "from-a.txt", "alpha\n");
+        fs::write(&flag, &peer_oid).unwrap();
+        install_pre_push_advance(&b, &world.bare, &flag);
+
+        fs::write(b.join("Assets").join("from-b.txt"), "beta\n").unwrap();
+        fs::write(
+            b.join("Assets").join("from-b.txt.meta"),
+            format!("guid: {}\n", fake_guid("from-b.txt")),
+        )
+        .unwrap();
+        let behind = b_engine.push().unwrap();
+        assert_eq!(behind.phase, "behind", "{behind:?}");
+        let held = remote_lock(&world.url).expect("handoff lock should stay held");
+        let state = read_state_json(&b);
+        assert_eq!(state["session_handoff"], true, "{state}");
+
+        let eager_a = world.engine(&world.a, "pc-a", ID_A, true, -1);
+        assert_eq!(eager_a.takeover_stale_lock(&held).unwrap().state, "mine");
+
+        let _follow = b_engine.push().unwrap();
+        assert!(b_engine.session_lock_lost());
+    }
 }
