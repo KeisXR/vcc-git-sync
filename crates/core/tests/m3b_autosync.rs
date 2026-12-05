@@ -2561,3 +2561,188 @@ fn the_row_carries_the_other_pcs_lock_oid_and_drops_it_when_free() {
     assert!(b.status().lock_owner.is_none(), "{:?}", b.status());
     assert!(b.status().lock_oid.is_none(), "{:?}", b.status());
 }
+
+/// A bare-repo `pre-receive` hook that rejects `refs/heads/main` with a
+/// changing number on each attempt while `fail-quota` exists, leaving lock ref
+/// pushes untouched.
+fn install_counting_main_hook(bare: &Path) {
+    let hooks = bare.join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let path = hooks.join("pre-receive");
+    fs::write(
+        &path,
+        "#!/bin/sh\n\
+         dir=\"${GIT_DIR:-.}\"\n\
+         while read old new ref; do\n\
+           case \"$ref\" in\n\
+             refs/heads/main)\n\
+               if [ -f \"$dir/fail-quota\" ]; then\n\
+                 n=0\n\
+                 if [ -f \"$dir/fail-count\" ]; then\n\
+                   n=$(cat \"$dir/fail-count\")\n\
+                 fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > \"$dir/fail-count\"\n\
+                 echo \"quota free ${n}000 is below the margin 2147483648\" >&2\n\
+                 exit 1\n\
+               fi\n\
+               ;;\n\
+           esac\n\
+         done\n\
+         exit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+    let status = Command::new("git")
+        .args(["--git-dir"])
+        .arg(bare)
+        .args(["config", "core.hooksPath"])
+        .arg(&hooks)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn repeated_errors_with_changing_numbers_notify_once_and_different_error_classes_notify_separately()
+{
+    let w = World::new();
+    let t0 = Instant::now();
+    let store = AnnouncedNotices::new();
+    let mut b = w
+        .syncer(&w.b, ID_B, "pc-b", t0)
+        .with_announced(store.clone());
+    settle(&mut b, t0, 11);
+
+    install_counting_main_hook(&w.bare);
+    fs::write(w.bare.join("fail-quota"), "").unwrap();
+    put(&w.b, "quota.txt", "q\n");
+    b.mark_dirty(at(t0, 20));
+
+    // First failure: raises one error notice and updates the row message.
+    let first = b.tick(at(t0, 31));
+    assert_eq!(kinds(&first), vec![NoticeKind::Error], "{first:?}");
+    assert_eq!(b.status().state, "error");
+    assert!(
+        first.notices[0].message.contains("quota free 1000"),
+        "{first:?}"
+    );
+    assert!(
+        b.status().message.contains("quota free 1000"),
+        "{:?}",
+        b.status()
+    );
+    let first_key = first.notices[0].key.clone();
+
+    // Retries with changing numbers keep the row message current without a new notice.
+    let second = b.tick(at(t0, 70));
+    assert_eq!(second.ran, vec!["push"], "{second:?}");
+    assert!(second.notices.is_empty(), "{second:?}");
+    assert!(
+        b.status().message.contains("quota free 2000"),
+        "{:?}",
+        b.status()
+    );
+
+    let third = b.tick(at(t0, 110));
+    assert_eq!(third.ran, vec!["push"], "{third:?}");
+    assert!(third.notices.is_empty(), "{third:?}");
+    assert!(
+        b.status().message.contains("quota free 3000"),
+        "{:?}",
+        b.status()
+    );
+
+    // A restarted syncer sharing the store suppresses the repeated error too.
+    let mut b_restarted = w
+        .syncer(&w.b, ID_B, "pc-b", t0)
+        .with_announced(store.clone());
+    let restarted = b_restarted.tick(at(t0, 115));
+    assert_eq!(restarted.ran, vec!["push"], "{restarted:?}");
+    assert!(restarted.notices.is_empty(), "{restarted:?}");
+    assert!(
+        b_restarted.status().message.contains("quota free 4000"),
+        "{:?}",
+        b_restarted.status()
+    );
+
+    // A different error class on the same project gets its own notice.
+    let merge_head = w.b.join(".git").join("MERGE_HEAD");
+    let head_oid = git_ok(&w.b, &["rev-parse", "HEAD"]);
+    fs::write(&merge_head, format!("{head_oid}\n")).unwrap();
+    let different = b.tick(at(t0, 150));
+    assert_eq!(kinds(&different), vec![NoticeKind::Error], "{different:?}");
+    assert_ne!(different.notices[0].key, first_key);
+    assert!(
+        different.notices[0].message.contains("merge"),
+        "{different:?}"
+    );
+    let still_different = b.tick(at(t0, 190));
+    assert!(still_different.notices.is_empty(), "{still_different:?}");
+
+    // Clearing the condition clears the marker so a later failure notifies again.
+    fs::remove_file(&merge_head).unwrap();
+    fs::remove_file(w.bare.join("fail-quota")).unwrap();
+    let cleared = b.tick(at(t0, 230));
+    assert!(cleared.notices.is_empty(), "{cleared:?}");
+    assert_eq!(b.status().state, "idle", "{:?}", b.status());
+    assert_eq!(b.status().phase, "synced", "{:?}", b.status());
+    assert!(bare_has(&w.bare, "refs/heads/main:Assets/quota.txt"));
+    assert_eq!(store.last(&w.b), None);
+
+    fs::write(w.bare.join("fail-quota"), "").unwrap();
+    put(&w.b, "quota2.txt", "q2\n");
+    b.mark_dirty(at(t0, 240));
+    let rearmed = b.tick(at(t0, 251));
+    assert_eq!(kinds(&rearmed), vec![NoticeKind::Error], "{rearmed:?}");
+    assert_eq!(rearmed.notices[0].key, first_key);
+    let rearmed_retry = b.tick(at(t0, 290));
+    assert!(rearmed_retry.notices.is_empty(), "{rearmed_retry:?}");
+}
+
+#[test]
+fn low_disk_error_uses_a_stable_key_and_distinguishes_other_message_errors() {
+    use std::io::Write;
+    let w = World::new();
+    let t0 = Instant::now();
+    let mut b = ProjectSyncer::new(
+        &w.b,
+        w.options(ID_B, "pc-b").disk_margin_bytes(u64::MAX),
+        settings(),
+        t0,
+    )
+    .unwrap();
+
+    let first = b.tick(at(t0, 11));
+    assert_eq!(kinds(&first), vec![NoticeKind::Error], "{first:?}");
+    assert!(
+        first.notices[0].message.contains("disk free ")
+            && first.notices[0].message.contains("is below the margin"),
+        "{first:?}"
+    );
+    assert_eq!(
+        first.notices[0].key,
+        "message:disk free # is below the margin #"
+    );
+
+    // Nudge disk free bytes and retry: no duplicate notice.
+    let mut scratch = fs::File::create(w.tmp.path.join("nudge.bin")).unwrap();
+    scratch.write_all(&vec![0x55u8; 64 * 1024]).unwrap();
+    scratch.sync_all().unwrap();
+    let retry = b.tick(at(t0, 50));
+    assert_eq!(retry.ran, vec!["push"], "{retry:?}");
+    assert!(retry.notices.is_empty(), "{retry:?}");
+
+    // Another Error::Message class on the same project gets its own notice.
+    let head_oid = git_ok(&w.b, &["rev-parse", "HEAD"]);
+    fs::write(w.b.join(".git").join("MERGE_HEAD"), format!("{head_oid}\n")).unwrap();
+    let different = b.tick(at(t0, 90));
+    assert_eq!(kinds(&different), vec![NoticeKind::Error], "{different:?}");
+    assert_ne!(different.notices[0].key, first.notices[0].key);
+}
