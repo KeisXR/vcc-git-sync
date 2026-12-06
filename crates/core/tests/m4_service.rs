@@ -1036,7 +1036,7 @@ fn foreground_and_background_progress_hooks_report_project_and_terminal_states()
     )
     .unwrap();
     let vrc = tmp.path.join("missing-vrc-get").display().to_string();
-    let bare_remote = server.bare("SvcProgress").display().to_string();
+    let bare_remote = server.url("SvcProgress");
     let factory: OptionsFactory = Arc::new(move |path: &Path| {
         let id = vcc_git_sync::identity::identity_for(path, None, Some("pc-a".to_string()))?;
         Ok(EngineOptions::new(bare_remote.clone(), id.owner, id.host)
@@ -1063,7 +1063,7 @@ fn foreground_and_background_progress_hooks_report_project_and_terminal_states()
             .all(|e| e.project.as_deref() == Some(copy_dest.to_string_lossy().as_ref())));
         assert_eq!(list.iter().filter(|e| e.done).count(), 1);
         let last = list.last().unwrap();
-        assert_eq!(last.stage, "done");
+        assert_eq!(last.stage, "done", "{last:?}");
         assert_eq!(last.percent, Some(100));
         assert_eq!(last.error, None);
     }
