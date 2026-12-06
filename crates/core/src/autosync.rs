@@ -377,6 +377,8 @@ pub struct ProjectSyncer {
     woken: bool,
     /// The next Unity check reads the process list afresh (set by a wake).
     fresh_probe: bool,
+    /// Optional real-time progress sink attached to background sync cycles.
+    progress: Option<crate::progress::ProgressSink>,
 }
 
 impl ProjectSyncer {
@@ -448,7 +450,30 @@ impl ProjectSyncer {
             orphan_since: None,
             woken: false,
             fresh_probe: false,
+            progress: None,
         })
+    }
+
+    /// Installs a real-time progress callback for background sync cycles.
+    pub fn with_progress_hook(mut self, hook: crate::progress::ProgressSink) -> Self {
+        self.progress = Some(hook);
+        self
+    }
+
+    fn start_sync_progress(
+        &self,
+        initial_message: &str,
+    ) -> (
+        Option<crate::progress::ProgressContext>,
+        crate::progress::OperationGuard,
+    ) {
+        let ctx = self.progress.as_ref().map(|sink| {
+            crate::progress::ProgressContext::new("sync", Arc::clone(sink))
+                .with_project(self.path.display().to_string())
+                .with_background(true)
+        });
+        let guard = crate::progress::OperationGuard::start(ctx.as_ref(), initial_message);
+        (ctx, guard)
     }
 
     /// Replace the session lock and wait-launch intervals.
@@ -767,16 +792,24 @@ impl ProjectSyncer {
                 return tick;
             }
             tick.ran.push("push".to_string());
-            let outcome = self.engine.push();
-            self.handle(outcome, now, true, &mut tick);
+            let (ctx, mut guard) = self.start_sync_progress("変更を送信中");
+            let outcome = match ctx.as_ref() {
+                Some(c) => self.engine.with_progress(Some(c.subtask())).push(),
+                None => self.engine.push(),
+            };
+            self.handle(outcome, now, true, &mut tick, ctx.as_ref(), &mut guard);
             self.cancel_wait_if_paused(&mut tick);
             self.show_waiting();
             return tick;
         }
         if woken || now >= self.next_pull {
             tick.ran.push("pull".to_string());
-            let outcome = self.engine.pull();
-            self.handle(outcome, now, false, &mut tick);
+            let (ctx, mut guard) = self.start_sync_progress("更新を確認中");
+            let outcome = match ctx.as_ref() {
+                Some(c) => self.engine.with_progress(Some(c.subtask())).pull(),
+                None => self.engine.pull(),
+            };
+            self.handle(outcome, now, false, &mut tick, ctx.as_ref(), &mut guard);
             self.cancel_wait_if_paused(&mut tick);
         }
         self.show_waiting();
@@ -1294,39 +1327,83 @@ impl ProjectSyncer {
         now: Instant,
         was_push: bool,
         tick: &mut Tick,
+        ctx: Option<&crate::progress::ProgressContext>,
+        guard: &mut crate::progress::OperationGuard,
     ) {
         self.status.last_run = Some(now_rfc3339());
         let mut report = match outcome {
             Ok(report) => report,
-            Err(err) => return self.handle_error(err, now, tick),
+            Err(err) => {
+                let err_text = err.to_string();
+                self.handle_error(err, now, tick);
+                guard.finish_err("同期に失敗しました", err_text);
+                return;
+            }
         };
         if was_push && report.phase == "behind" {
             // The remote moved. Take it, then send what is still ahead.
             tick.ran.push("pull".to_string());
-            match self.engine.pull() {
+            let pulled = match ctx {
+                Some(c) => self.engine.with_progress(Some(c.subtask())).pull(),
+                None => self.engine.pull(),
+            };
+            match pulled {
                 Ok(pulled) => {
                     report = pulled;
                     if report.ahead > 0 && report.phase == "synced" {
                         tick.ran.push("push".to_string());
-                        match self.engine.push() {
+                        let pushed = match ctx {
+                            Some(c) => self.engine.with_progress(Some(c.subtask())).push(),
+                            None => self.engine.push(),
+                        };
+                        match pushed {
                             Ok(sent) => report = sent,
-                            Err(err) => return self.handle_error(err, now, tick),
+                            Err(err) => {
+                                let err_text = err.to_string();
+                                self.handle_error(err, now, tick);
+                                guard.finish_err("同期に失敗しました", err_text);
+                                return;
+                            }
                         }
                     }
                 }
-                Err(err) => return self.handle_error(err, now, tick),
+                Err(err) => {
+                    let err_text = err.to_string();
+                    self.handle_error(err, now, tick);
+                    guard.finish_err("同期に失敗しました", err_text);
+                    return;
+                }
             }
         } else if !was_push && (report.ahead > 0 || report.phase == "pending-push") {
             // Unsent commits from an earlier failure. Reconnected, so send them.
             if matches!(report.phase.as_str(), "synced" | "pending-push" | "idle") {
                 tick.ran.push("push".to_string());
-                match self.engine.push() {
+                let pushed = match ctx {
+                    Some(c) => self.engine.with_progress(Some(c.subtask())).push(),
+                    None => self.engine.push(),
+                };
+                match pushed {
                     Ok(sent) => report = sent,
-                    Err(err) => return self.handle_error(err, now, tick),
+                    Err(err) => {
+                        let err_text = err.to_string();
+                        self.handle_error(err, now, tick);
+                        guard.finish_err("同期に失敗しました", err_text);
+                        return;
+                    }
                 }
             }
         }
         self.apply_report(&report, now, tick);
+        if matches!(report.phase.as_str(), "synced" | "idle" | "no-remote-main") {
+            let msg = if report.auto_merged {
+                "自動統合して同期しました"
+            } else {
+                "同期が完了しました"
+            };
+            guard.finish_ok(msg);
+        } else {
+            guard.finish_err("同期を完了できませんでした", self.status.message.clone());
+        }
     }
 
     fn apply_report(&mut self, report: &EngineReport, now: Instant, tick: &mut Tick) {
@@ -2019,6 +2096,7 @@ pub struct SyncHub {
     timing: SessionTiming,
     announced: AnnouncedNotices,
     retract: Option<RetractSink>,
+    progress: Option<crate::progress::ProgressSink>,
 }
 
 impl SyncHub {
@@ -2037,6 +2115,7 @@ impl SyncHub {
             timing: SessionTiming::default(),
             announced: AnnouncedNotices::new(),
             retract: None,
+            progress: None,
         }
     }
 
@@ -2055,6 +2134,12 @@ impl SyncHub {
     /// Called when a `peer-conflict` notice is over.
     pub fn with_retract(mut self, retract: RetractSink) -> Self {
         self.retract = Some(retract);
+        self
+    }
+
+    /// Installs a real-time progress hook for background auto-sync ticks.
+    pub fn with_progress_hook(mut self, hook: crate::progress::ProgressSink) -> Self {
+        self.progress = Some(hook);
         self
     }
 
@@ -2094,11 +2179,16 @@ impl SyncHub {
             if self.syncers.contains_key(path) {
                 continue;
             }
+            let progress = self.progress.clone();
             let started = (self.factory)(path).and_then(|options| {
-                ProjectSyncer::new(path, options, self.settings.clone(), now).map(|syncer| {
-                    syncer
+                ProjectSyncer::new(path, options, self.settings.clone(), now).map(|mut syncer| {
+                    syncer = syncer
                         .with_timing(self.timing)
-                        .with_announced(self.announced.clone())
+                        .with_announced(self.announced.clone());
+                    if let Some(hook) = progress {
+                        syncer = syncer.with_progress_hook(hook);
+                    }
+                    syncer
                 })
             });
             match started {

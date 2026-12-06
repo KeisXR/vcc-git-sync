@@ -49,11 +49,12 @@ use crate::git_ops::{unity_lockfile_present, UnityProbe};
 use crate::identity::default_host;
 use crate::identity::identity_for;
 use crate::onboard::{
-    self, check_new_folder, clone_project_with, copy_for_onboarding, list_server_projects,
-    prepare_with_choices, CloneReport, CloneRequest, CloneToken, LocalProject, OnboardChoices,
-    OnboardPlan, OnboardReport, OnboardRequest, ServerListing,
+    self, check_new_folder, clone_project_with_progress, copy_for_onboarding_with_progress,
+    list_server_projects, prepare_with_choices, CloneReport, CloneRequest, CloneToken,
+    LocalProject, OnboardChoices, OnboardPlan, OnboardReport, OnboardRequest, ServerListing,
 };
 use crate::pathsafe::same_path;
+use crate::progress::{OperationGuard, ProgressContext, ProgressSink};
 use crate::redact::remote_has_userinfo;
 use crate::registry::{
     add_manual, list_registry, set_enabled, ProjectRow, RegistryOptions, TraySummary,
@@ -168,7 +169,10 @@ pub struct AppService {
     tuner: Option<Tuner>,
     exe: PathBuf,
     log: Arc<Mutex<NoticeLog>>,
+    /// Called for every new notice, after it is logged. The app shows an OS notification here.
     on_notice: Option<NoticeSink>,
+    /// Called for every real-time sync progress update.
+    on_progress: Option<ProgressSink>,
     hub: Mutex<Option<HubHandle>>,
     unity: Arc<UnityDetector>,
     applying: Mutex<()>,
@@ -202,6 +206,7 @@ impl AppService {
             exe,
             log: Arc::default(),
             on_notice: None,
+            on_progress: None,
             hub: Mutex::new(None),
             unity: Arc::new(UnityDetector::system()),
             applying: Mutex::new(()),
@@ -277,6 +282,27 @@ impl AppService {
         self
     }
 
+    /// Called for every real-time sync progress update (manual foreground and
+    /// background autosync operations).
+    pub fn with_progress_hook(mut self, hook: ProgressSink) -> Self {
+        self.on_progress = Some(hook);
+        self
+    }
+
+    pub(crate) fn progress_context(
+        &self,
+        operation: &str,
+        project: Option<&Path>,
+    ) -> Option<ProgressContext> {
+        self.on_progress.as_ref().map(|hook| {
+            let mut ctx = ProgressContext::new(operation, Arc::clone(hook));
+            if let Some(path) = project {
+                ctx = ctx.with_project(path.display().to_string());
+            }
+            ctx
+        })
+    }
+
     pub fn registry_options(&self) -> &RegistryOptions {
         &self.registry
     }
@@ -331,10 +357,13 @@ impl AppService {
                 }
             });
             let paths = self.eligible()?;
-            let hub = SyncHub::new(self.settings(), factory, sink)
+            let mut hub = SyncHub::new(self.settings(), factory, sink)
                 .with_timing(self.timing)
                 .with_announced(self.announced.clone())
                 .with_retract(retract);
+            if let Some(progress) = &self.on_progress {
+                hub = hub.with_progress_hook(Arc::clone(progress));
+            }
             let handle = hub.spawn(Duration::from_millis(500));
             handle.enable(paths);
             if let Ok(mut slot) = self.hub.lock() {
@@ -506,8 +535,14 @@ impl AppService {
         // Reject duplicates throughout preview + apply, including between engine locks.
         let _applying = self.applying.try_lock().map_err(|_| Error::Busy)?;
         self.require_started(project)?;
-        let engine = self.engine_for(project)?;
-        let report = self.wait_engine(|| conflict::apply(&engine, choices))?;
+        let ctx = self.progress_context("conflict_apply", Some(project));
+        let mut guard = OperationGuard::start(ctx.as_ref(), "競合の解消を準備中");
+        let res = (|| -> Result<EngineReport> {
+            let sub = ctx.as_ref().map(|c| c.subtask());
+            let engine = self.engine_with(project, move |o| o.progress(sub))?;
+            self.wait_engine(|| conflict::apply(&engine, choices))
+        })();
+        let report = Engine::finish_engine_guard(&mut guard, res, "競合の解消が完了しました")?;
         if report.phase == "synced" || report.pushed {
             self.announced.clear(project);
             if let Ok(slot) = self.hub.lock() {
@@ -951,24 +986,42 @@ impl AppService {
         if row.onboard != "copy" || !row.in_place {
             return Err(Error::message(row.switch_reason));
         }
-        let (_, api) = self.open_api()?;
-        let mut report = onboard::onboard(
-            &OnboardRequest {
-                path: path.to_path_buf(),
-                repo_name: repo_name.to_string(),
-                host: None,
-                unity: self.unity_probe(path),
-                in_place: true,
-                http_token: None,
-                token_server: None,
-                plain_http: Vec::new(),
-                choices,
-                fail_at: None,
-            },
-            api.as_ref(),
-        )?;
-        self.turn_on_after(path, &mut report);
-        Ok(report)
+        let ctx = self.progress_context("onboard", Some(path));
+        let mut guard = OperationGuard::start(ctx.as_ref(), "取り込みを準備中");
+        let res = (|| -> Result<OnboardReport> {
+            let (_, api) = self.open_api()?;
+            let sub = ctx.as_ref().map(|c| c.subtask());
+            let mut report = onboard::onboard_with_progress(
+                &OnboardRequest {
+                    path: path.to_path_buf(),
+                    repo_name: repo_name.to_string(),
+                    host: None,
+                    unity: self.unity_probe(path),
+                    in_place: true,
+                    http_token: None,
+                    token_server: None,
+                    plain_http: Vec::new(),
+                    choices,
+                    fail_at: None,
+                },
+                api.as_ref(),
+                sub.as_ref(),
+            )?;
+            self.turn_on_after(path, &mut report);
+            Ok(report)
+        })();
+        match &res {
+            Ok(report) if report.status == "done" => {
+                guard.finish_ok("取り込みが完了しました");
+            }
+            Ok(report) => {
+                guard.finish_err("取り込みを完了できませんでした", report.message.clone());
+            }
+            Err(err) => {
+                guard.finish_err("取り込みに失敗しました", err.to_string());
+            }
+        }
+        res
     }
 
     /// Import a sandbox (or continue a stopped import) after the user
@@ -991,24 +1044,42 @@ impl AppService {
         if row.onboard != "onboard" && row.onboard != "retry" {
             return Err(Error::message(row.switch_reason));
         }
-        let (_, api) = self.open_api()?;
-        let mut report = onboard::onboard(
-            &OnboardRequest {
-                path: path.to_path_buf(),
-                repo_name: repo_name.to_string(),
-                host: None,
-                unity: self.unity_probe(path),
-                in_place: false,
-                http_token: None,
-                token_server: None,
-                plain_http: Vec::new(),
-                choices,
-                fail_at: None,
-            },
-            api.as_ref(),
-        )?;
-        self.turn_on_after(path, &mut report);
-        Ok(report)
+        let ctx = self.progress_context("onboard", Some(path));
+        let mut guard = OperationGuard::start(ctx.as_ref(), "取り込みを準備中");
+        let res = (|| -> Result<OnboardReport> {
+            let (_, api) = self.open_api()?;
+            let sub = ctx.as_ref().map(|c| c.subtask());
+            let mut report = onboard::onboard_with_progress(
+                &OnboardRequest {
+                    path: path.to_path_buf(),
+                    repo_name: repo_name.to_string(),
+                    host: None,
+                    unity: self.unity_probe(path),
+                    in_place: false,
+                    http_token: None,
+                    token_server: None,
+                    plain_http: Vec::new(),
+                    choices,
+                    fail_at: None,
+                },
+                api.as_ref(),
+                sub.as_ref(),
+            )?;
+            self.turn_on_after(path, &mut report);
+            Ok(report)
+        })();
+        match &res {
+            Ok(report) if report.status == "done" => {
+                guard.finish_ok("取り込みが完了しました");
+            }
+            Ok(report) => {
+                guard.finish_err("取り込みを完了できませんでした", report.message.clone());
+            }
+            Err(err) => {
+                guard.finish_err("取り込みに失敗しました", err.to_string());
+            }
+        }
+        res
     }
 
     /// "コピーを作って取り込む": read the real folder, copy it to `dest`,
@@ -1039,77 +1110,101 @@ impl AppService {
         if row.onboard != "copy" {
             return Err(Error::message(row.switch_reason));
         }
-        let (_, api) = self.open_api()?;
-        let plan = prepare_with_choices(
-            source,
-            Some(repo_name),
-            api.as_ref(),
-            self.unity_probe(source).as_ref(),
-            false,
-            &choices,
-        )?;
-        if !plan.can_run {
-            let status = if plan.name_taken.is_some() {
-                "name-taken"
-            } else {
-                "blocked"
-            };
-            let mut reasons = plan.stop_reasons.clone();
-            if plan.integrity.blocking {
-                reasons.push(format!(
-                    "取り込み前の検査で止めました。{}",
-                    plan.integrity.blocking_message()
+        let ctx = self.progress_context("onboard", Some(dest));
+        let mut guard = OperationGuard::start(ctx.as_ref(), "取り込みの準備中");
+        let res = (|| -> Result<OnboardReport> {
+            let (_, api) = self.open_api()?;
+            let plan = prepare_with_choices(
+                source,
+                Some(repo_name),
+                api.as_ref(),
+                self.unity_probe(source).as_ref(),
+                false,
+                &choices,
+            )?;
+            if !plan.can_run {
+                let status = if plan.name_taken.is_some() {
+                    "name-taken"
+                } else {
+                    "blocked"
+                };
+                let mut reasons = plan.stop_reasons.clone();
+                if plan.integrity.blocking {
+                    reasons.push(format!(
+                        "取り込み前の検査で止めました。{}",
+                        plan.integrity.blocking_message()
+                    ));
+                }
+                if let Some(repo) = &plan.name_taken {
+                    reasons.push(format!(
+                        "サーバーに同じ名前のリポジトリ「{}」があります。",
+                        repo.name
+                    ));
+                }
+                return Ok(OnboardReport {
+                    status: status.to_string(),
+                    message: format!("コピーは作っていません。{}", reasons.join(" ")),
+                    path: source.display().to_string(),
+                    plan: Some(plan.clone()),
+                    repo: plan.name_taken,
+                    remote: None,
+                    project_id: None,
+                    steps: Vec::new(),
+                    leftovers: Vec::new(),
+                    push: None,
+                    warnings: Vec::new(),
+                });
+            }
+            let copy_step = ctx.as_ref().map(|c| c.step(5, 35));
+            copy_for_onboarding_with_progress(
+                source,
+                dest,
+                &self.other_paths(),
+                copy_step.as_ref(),
+            )?;
+            {
+                let _registry = self.registry_lock.lock().map_err(|_| Error::Busy)?;
+                add_manual(&self.registry, dest)?;
+            }
+            let onboard_step = ctx.as_ref().map(|c| c.step(35, 100));
+            let mut report = onboard::onboard_with_progress(
+                &OnboardRequest {
+                    path: dest.to_path_buf(),
+                    repo_name: repo_name.to_string(),
+                    host: None,
+                    unity: self.unity_probe(dest),
+                    in_place: false,
+                    http_token: None,
+                    token_server: None,
+                    plain_http: Vec::new(),
+                    choices,
+                    fail_at: None,
+                },
+                api.as_ref(),
+                onboard_step.as_ref(),
+            )?;
+            report.steps.insert(0, "copy".to_string());
+            self.turn_on_after(dest, &mut report);
+            if report.status == "done" {
+                report.message.push_str(&format!(
+                    " 元のフォルダは変更していません。これからはコピー（{}）を ALCOM に「既存のプロジェクトを追加」で登録して使ってください。",
+                    dest.display()
                 ));
             }
-            if let Some(repo) = &plan.name_taken {
-                reasons.push(format!(
-                    "サーバーに同じ名前のリポジトリ「{}」があります。",
-                    repo.name
-                ));
+            Ok(report)
+        })();
+        match &res {
+            Ok(report) if report.status == "done" => {
+                guard.finish_ok("取り込みが完了しました");
             }
-            return Ok(OnboardReport {
-                status: status.to_string(),
-                message: format!("コピーは作っていません。{}", reasons.join(" ")),
-                path: source.display().to_string(),
-                plan: Some(plan.clone()),
-                repo: plan.name_taken,
-                remote: None,
-                project_id: None,
-                steps: Vec::new(),
-                leftovers: Vec::new(),
-                push: None,
-                warnings: Vec::new(),
-            });
+            Ok(report) => {
+                guard.finish_err("取り込みを完了できませんでした", report.message.clone());
+            }
+            Err(err) => {
+                guard.finish_err("取り込みに失敗しました", err.to_string());
+            }
         }
-        copy_for_onboarding(source, dest, &self.other_paths())?;
-        {
-            let _registry = self.registry_lock.lock().map_err(|_| Error::Busy)?;
-            add_manual(&self.registry, dest)?;
-        }
-        let mut report = onboard::onboard(
-            &OnboardRequest {
-                path: dest.to_path_buf(),
-                repo_name: repo_name.to_string(),
-                host: None,
-                unity: self.unity_probe(dest),
-                in_place: false,
-                http_token: None,
-                token_server: None,
-                plain_http: Vec::new(),
-                choices,
-                fail_at: None,
-            },
-            api.as_ref(),
-        )?;
-        report.steps.insert(0, "copy".to_string());
-        self.turn_on_after(dest, &mut report);
-        if report.status == "done" {
-            report.message.push_str(&format!(
-                " 元のフォルダは変更していません。これからはコピー（{}）を ALCOM に「既存のプロジェクトを追加」で登録して使ってください。",
-                dest.display()
-            ));
-        }
-        Ok(report)
+        res
     }
 
     fn turn_on_after(&self, path: &Path, report: &mut OnboardReport) {
@@ -1158,24 +1253,56 @@ impl AppService {
     /// turning it on retries the restore through normal sync.
     pub fn clone_server(&self, repo_name: &str, dest: Option<&Path>) -> Result<CloneOutcome> {
         let _busy = self.onboarding.try_lock().map_err(|_| Error::Busy)?;
-        let (_, api) = self.open_api()?;
-        let rows = self.rows()?;
         let dest = match dest {
             Some(dest) => dest.to_path_buf(),
             None => self.clone_root().join(repo_name),
         };
-        let unity = self.unity.clone();
-        let tuner = self.tuner.clone();
-        let make = move |path: &Path, remote: &str| -> Result<EngineOptions> {
-            engine_options(path, remote, &unity, tuner.as_ref())
-        };
-        let report = clone_listed(api.as_ref(), &rows, repo_name, &dest, None, &make)?;
-        let _registry = self.registry_lock.lock().map_err(|_| Error::Busy)?;
-        let outcome = record_clone(&self.registry, &dest, report);
-        if outcome.enabled {
-            let _ = self.refresh();
+        let ctx = self.progress_context("clone", Some(&dest));
+        let mut guard = OperationGuard::start(ctx.as_ref(), "クローンを準備中");
+        let res = (|| -> Result<CloneOutcome> {
+            let (_, api) = self.open_api()?;
+            let rows = self.rows()?;
+            let unity = self.unity.clone();
+            let tuner = self.tuner.clone();
+            let make = move |path: &Path, remote: &str| -> Result<EngineOptions> {
+                engine_options(path, remote, &unity, tuner.as_ref())
+            };
+            let clone_step = ctx.as_ref().map(|c| c.step(0, 98));
+            let report = clone_listed_with_progress(
+                api.as_ref(),
+                &rows,
+                repo_name,
+                &dest,
+                None,
+                &make,
+                clone_step.as_ref(),
+            )?;
+            let _registry = self.registry_lock.lock().map_err(|_| Error::Busy)?;
+            let outcome = record_clone(&self.registry, &dest, report);
+            if outcome.enabled {
+                let _ = self.refresh();
+            }
+            Ok(outcome)
+        })();
+        match &res {
+            Ok(outcome) if outcome.report.status == "done" => {
+                guard.finish_ok("クローンが完了しました");
+            }
+            Ok(outcome) => {
+                guard.finish_err(
+                    "クローンを完了できませんでした",
+                    outcome
+                        .report
+                        .restore_error
+                        .as_deref()
+                        .unwrap_or(&outcome.report.message),
+                );
+            }
+            Err(err) => {
+                guard.finish_err("クローンに失敗しました", err.to_string());
+            }
         }
-        Ok(outcome)
+        res
     }
 }
 
@@ -1209,49 +1336,82 @@ pub fn clone_listed(
     token: Option<&CloneToken>,
     make_options: &dyn Fn(&Path, &str) -> Result<EngineOptions>,
 ) -> Result<CloneReport> {
-    // Only the one repository is checked, so the reason is exact.
-    let owner = api.login()?;
-    let repo = api.get_repo(&owner, repo_name)?.ok_or_else(|| {
-        Error::message(format!("サーバーにリポジトリ「{repo_name}」がありません"))
-    })?;
-    let marker = api
-        .project_file(&repo)?
-        .and_then(|bytes| onboard::parse_marker(&bytes))
-        .ok_or_else(|| {
-            Error::message(format!(
-                "「{}」は同期用のリポジトリではありません（.vcc-git-sync/project.json がありません）",
-                repo.name
-            ))
+    clone_listed_with_progress(api, rows, repo_name, dest, token, make_options, None)
+}
+
+/// [`clone_listed`] with optional real-time progress reporting.
+pub fn clone_listed_with_progress(
+    api: &dyn ServerApi,
+    rows: &[ProjectRow],
+    repo_name: &str,
+    dest: &Path,
+    token: Option<&CloneToken>,
+    make_options: &dyn Fn(&Path, &str) -> Result<EngineOptions>,
+    progress: Option<&ProgressContext>,
+) -> Result<CloneReport> {
+    let mut guard = OperationGuard::start(progress, "クローンを準備中");
+    let res = (|| -> Result<CloneReport> {
+        // Only the one repository is checked, so the reason is exact.
+        let owner = api.login()?;
+        let repo = api.get_repo(&owner, repo_name)?.ok_or_else(|| {
+            Error::message(format!("サーバーにリポジトリ「{repo_name}」がありません"))
         })?;
-    if let Some(row) = rows.iter().find(|row| {
-        row.folder_exists
-            && (row
-                .remote
-                .as_deref()
-                .is_some_and(|remote| same_remote(remote, &repo.clone_url))
-                || row.project_id.as_deref() == Some(marker.project_id.as_str()))
-    }) {
-        return Err(Error::message(format!(
-            "このプロジェクトはすでにこのPCにあります: {}",
-            row.path
-        )));
+        let marker = api
+            .project_file(&repo)?
+            .and_then(|bytes| onboard::parse_marker(&bytes))
+            .ok_or_else(|| {
+                Error::message(format!(
+                    "「{}」は同期用のリポジトリではありません（.vcc-git-sync/project.json がありません）",
+                    repo.name
+                ))
+            })?;
+        if let Some(row) = rows.iter().find(|row| {
+            row.folder_exists
+                && (row
+                    .remote
+                    .as_deref()
+                    .is_some_and(|remote| same_remote(remote, &repo.clone_url))
+                    || row.project_id.as_deref() == Some(marker.project_id.as_str()))
+        }) {
+            return Err(Error::message(format!(
+                "このプロジェクトはすでにこのPCにあります: {}",
+                row.path
+            )));
+        }
+        let others: Vec<PathBuf> = rows
+            .iter()
+            .filter(|row| row.folder_exists)
+            .map(|row| PathBuf::from(&row.path))
+            .collect();
+        check_new_folder(dest, &others)?;
+        let sub = progress.map(|c| c.subtask());
+        clone_project_with_progress(
+            &CloneRequest {
+                repo,
+                dest: dest.to_path_buf(),
+            },
+            token,
+            api,
+            &others,
+            make_options,
+            sub.as_ref(),
+        )
+    })();
+    match &res {
+        Ok(report) if report.status == "done" => {
+            guard.finish_ok("クローンが完了しました");
+        }
+        Ok(report) => {
+            guard.finish_err(
+                "クローンを完了できませんでした",
+                report.restore_error.as_deref().unwrap_or(&report.message),
+            );
+        }
+        Err(err) => {
+            guard.finish_err("クローンに失敗しました", err.to_string());
+        }
     }
-    let others: Vec<PathBuf> = rows
-        .iter()
-        .filter(|row| row.folder_exists)
-        .map(|row| PathBuf::from(&row.path))
-        .collect();
-    check_new_folder(dest, &others)?;
-    clone_project_with(
-        &CloneRequest {
-            repo,
-            dest: dest.to_path_buf(),
-        },
-        token,
-        api,
-        &others,
-        make_options,
-    )
+    res
 }
 
 /// Add a clone to the list, and turn its switch on only when LFS and VPM
@@ -1517,30 +1677,47 @@ impl AppService {
         if self.unity_open(project) {
             return Err(unity_open());
         }
-        let exe = editor.clone();
-        let engine = self.engine_with(project, move |options| {
-            options.unity_exe(exe).detach_unity(true)
-        })?;
-        let report = self.wait_engine(|| engine.launch()).map_err(plain)?;
-        let launched = report.ready_to_launch;
-        Ok(LaunchOutcome {
-            launched,
-            reason: if launched {
-                String::new()
-            } else {
-                launch_reason(&report)
-            },
-            editor: editor.display().to_string(),
-            lock_owner: report.lock_owner.clone(),
-            lock_heartbeat_at: report.lock_heartbeat_at.clone(),
-            lock_stale: report.phase == "stale-suspected",
-            lock_oid: report
-                .lock_owner
-                .as_ref()
-                .filter(|_| !report.lock_oid.is_empty())
-                .map(|_| report.lock_oid.clone()),
-            report,
-        })
+        let ctx = self.progress_context("launch", Some(project));
+        let mut guard = OperationGuard::start(ctx.as_ref(), "Unity 起動前の同期を準備中");
+        let res = (|| -> Result<LaunchOutcome> {
+            let exe = editor.clone();
+            let sub = ctx.as_ref().map(|c| c.subtask());
+            let engine = self.engine_with(project, move |options| {
+                options.unity_exe(exe).detach_unity(true).progress(sub)
+            })?;
+            let report = self.wait_engine(|| engine.launch()).map_err(plain)?;
+            let launched = report.ready_to_launch;
+            Ok(LaunchOutcome {
+                launched,
+                reason: if launched {
+                    String::new()
+                } else {
+                    launch_reason(&report)
+                },
+                editor: editor.display().to_string(),
+                lock_owner: report.lock_owner.clone(),
+                lock_heartbeat_at: report.lock_heartbeat_at.clone(),
+                lock_stale: report.phase == "stale-suspected",
+                lock_oid: report
+                    .lock_owner
+                    .as_ref()
+                    .filter(|_| !report.lock_oid.is_empty())
+                    .map(|_| report.lock_oid.clone()),
+                report,
+            })
+        })();
+        match &res {
+            Ok(outcome) if outcome.launched => {
+                guard.finish_ok("Unity を起動しました");
+            }
+            Ok(outcome) => {
+                guard.finish_err("Unity を起動できませんでした", outcome.reason.clone());
+            }
+            Err(err) => {
+                guard.finish_err("Unity 起動前の同期に失敗しました", err.to_string());
+            }
+        }
+        res
     }
 
     /// "終わったら起動" (DESIGN §10.1): the worker looks at the lock every
@@ -1653,9 +1830,16 @@ impl AppService {
                 "復帰が必要な状態ではありません。同期を再開します。",
             ));
         }
-        let report = self
-            .wait_engine(|| engine.recover(choice, true))
-            .map_err(plain)?;
+        let ctx = self.progress_context("recover", Some(project));
+        let mut guard = OperationGuard::start(ctx.as_ref(), "復帰処理を準備中");
+        let sub = ctx.as_ref().map(|c| c.subtask());
+        let res = self
+            .engine_with(project, move |o| o.progress(sub))
+            .and_then(|engine| {
+                self.wait_engine(|| engine.recover(choice, true))
+                    .map_err(plain)
+            });
+        let report = Engine::finish_engine_guard(&mut guard, res, "復帰処理が完了しました")?;
         if report.phase != "open-unsynced" {
             self.resume(project);
         }

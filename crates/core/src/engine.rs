@@ -103,6 +103,8 @@ pub struct EngineOptions {
     /// safety rule of DESIGN §6.4 holds (2026-12-04). Default is on. Only
     /// while the engine lock is on and Unity is closed.
     pub auto_merge: bool,
+    /// Optional real-time progress sink/context for sync operations.
+    pub progress: Option<crate::progress::ProgressContext>,
 }
 
 impl EngineOptions {
@@ -126,6 +128,7 @@ impl EngineOptions {
             allow_locked_push: false,
             detach_unity: false,
             auto_merge: true,
+            progress: None,
         }
     }
 
@@ -184,6 +187,11 @@ impl EngineOptions {
 
     pub fn auto_merge(mut self, on: bool) -> Self {
         self.auto_merge = on;
+        self
+    }
+
+    pub fn progress(mut self, progress: Option<crate::progress::ProgressContext>) -> Self {
+        self.progress = progress;
         self
     }
 }
@@ -534,9 +542,82 @@ impl Engine {
             return Err(Error::safety("refusing an empty remote"));
         }
         Ok(Self {
-            repo: repo.with_unity_gate(options.unity_probe.clone()),
+            repo: repo
+                .with_unity_gate(options.unity_probe.clone())
+                .with_progress(options.progress.clone()),
             options,
         })
+    }
+
+    pub fn with_progress(&self, progress: Option<crate::progress::ProgressContext>) -> Self {
+        Self {
+            repo: self.repo.clone().with_progress(progress.clone()),
+            options: self.options.clone().progress(progress),
+        }
+    }
+
+    pub(crate) fn progress_ctx(&self) -> Option<&crate::progress::ProgressContext> {
+        self.options.progress.as_ref()
+    }
+
+    pub(super) fn with_progress_step(&self, lo: u8, hi: u8) -> Self {
+        let next = self.options.progress.as_ref().map(|ctx| ctx.step(lo, hi));
+        self.with_progress(next)
+    }
+
+    pub(super) fn repo_for_step(&self, lo: u8, hi: u8) -> Repo {
+        match &self.options.progress {
+            Some(ctx) => self.repo.clone().with_progress(Some(ctx.step(lo, hi))),
+            None => self.repo.clone(),
+        }
+    }
+
+    pub(super) fn emit_step(&self, stage: &str, message: &str, pct: u8) {
+        if let Some(ctx) = &self.options.progress {
+            ctx.emit_stage(stage, message, 0, None, None, None, Some(pct));
+        }
+    }
+
+    pub(crate) fn is_error_phase(phase: &str) -> bool {
+        matches!(
+            phase,
+            "offline"
+                | "resolve-failed"
+                | "lfs-incomplete"
+                | "pending-push"
+                | "open-unsynced"
+                | "paused-conflict"
+                | "locked"
+                | "stale-suspected"
+                | "lock-lost"
+                | "lock-unknown"
+                | "lock-ref-unsupported"
+        )
+    }
+
+    pub(crate) fn finish_engine_guard(
+        guard: &mut crate::progress::OperationGuard,
+        res: Result<EngineReport>,
+        ok_msg: &str,
+    ) -> Result<EngineReport> {
+        match &res {
+            Ok(report) if Self::is_error_phase(&report.phase) => {
+                let detail = report
+                    .messages
+                    .last()
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| report.phase.clone());
+                guard.finish_err("同期を完了できませんでした", detail);
+            }
+            Ok(_) => {
+                guard.finish_ok(ok_msg);
+            }
+            Err(err) => {
+                guard.finish_err("同期処理に失敗しました", err.to_string());
+            }
+        }
+        res
     }
 
     pub fn path(&self) -> &Path {
@@ -548,15 +629,32 @@ impl Engine {
     }
 
     pub fn pull(&self) -> Result<EngineReport> {
-        self.with_lock(|engine| engine.pull_inner(false))
+        let mut guard =
+            crate::progress::OperationGuard::start(self.progress_ctx(), "変更の確認を準備中");
+        let res = self.with_lock(|engine| engine.pull_inner(false));
+        Self::finish_engine_guard(&mut guard, res, "同期が完了しました")
     }
 
     pub fn push(&self) -> Result<EngineReport> {
-        self.with_lock(|engine| engine.push_inner())
+        let mut guard =
+            crate::progress::OperationGuard::start(self.progress_ctx(), "変更の送信を準備中");
+        let res = self.with_lock(|engine| engine.push_inner());
+        Self::finish_engine_guard(&mut guard, res, "送信が完了しました")
     }
 
     pub fn launch(&self) -> Result<EngineReport> {
-        self.with_lock(|engine| engine.launch_inner())
+        let mut guard = crate::progress::OperationGuard::start(
+            self.progress_ctx(),
+            "Unity 起動前の同期を準備中",
+        );
+        let res = self.with_lock(|engine| engine.launch_inner());
+        match &res {
+            Ok(report) if report.ready_to_launch => {
+                guard.finish_ok("Unity を起動しました");
+                res
+            }
+            _ => Self::finish_engine_guard(&mut guard, res, "同期が完了しました"),
+        }
     }
 
     pub fn recover(&self, choice: RecoverChoice, confirm: bool) -> Result<EngineReport> {
@@ -571,19 +669,28 @@ impl Engine {
         confirm: bool,
         plan: Option<&str>,
     ) -> Result<EngineReport> {
-        self.with_lock(|engine| engine.recover_inner(choice, confirm, plan))
+        if !confirm {
+            return self.with_lock(|engine| engine.recover_inner(choice, confirm, plan));
+        }
+        let mut guard =
+            crate::progress::OperationGuard::start(self.progress_ctx(), "復帰処理を準備中");
+        let res = self.with_lock(|engine| engine.recover_inner(choice, confirm, plan));
+        Self::finish_engine_guard(&mut guard, res, "復帰処理が完了しました")
     }
 
     /// Reconnect path: retry a pending lock release, then pull.
     /// Divergence still becomes a conflict save. This does not steal a lock.
     pub fn resume(&self) -> Result<EngineReport> {
-        self.with_lock(|engine| {
+        let mut guard =
+            crate::progress::OperationGuard::start(self.progress_ctx(), "同期の再開を準備中");
+        let res = self.with_lock(|engine| {
             let mut report = engine.pull_inner(false)?;
             report.operation = "resume".to_string();
             engine.observe_lock(&mut report)?;
             engine.note_unpushed(&mut report)?;
             Ok(report)
-        })
+        });
+        Self::finish_engine_guard(&mut guard, res, "同期の再開が完了しました")
     }
 
     /// Explicit compare-and-swap takeover. Does not push `main`.
@@ -843,7 +950,7 @@ impl Engine {
     /// The old launch: pull, push when ahead, integrity check, editor.
     /// Returns the report and whether an editor was started.
     fn launch_synced(&self) -> Result<(EngineReport, bool)> {
-        let mut report = self.pull_inner(false)?;
+        let mut report = self.with_progress_step(5, 55).pull_inner(false)?;
         report.operation = "launch".to_string();
         if matches!(
             report.phase.as_str(),
@@ -868,7 +975,7 @@ impl Engine {
         if report.ahead > 0 || report.phase == "pending-push" || self.load_persisted().pending_push
         {
             let pulled_steps = report.steps.clone();
-            let mut pushed = self.push_inner()?;
+            let mut pushed = self.with_progress_step(55, 95).push_inner()?;
             pushed.operation = "launch".to_string();
             let mut steps = pulled_steps;
             steps.extend(pushed.steps);
@@ -977,7 +1084,7 @@ impl Engine {
         self.local_commit(&mut report)?;
         self.repo.ensure_origin(&self.options.remote)?;
         self.note_journal("push", "fetch", false)?;
-        let has_main = match self.repo.fetch_main() {
+        let has_main = match self.repo_for_step(15, 25).fetch_main() {
             Ok(has_main) => has_main,
             Err(err) => return self.offline_or_err(err, &mut report, true),
         };
@@ -1034,7 +1141,7 @@ impl Engine {
         // lock acquisition takes the normal behind / auto-merge / conflict path.
         if self.options.engine_lock {
             self.note_journal("push", "fetch", false)?;
-            let has_main = match self.repo.fetch_main() {
+            let has_main = match self.repo_for_step(25, 35).fetch_main() {
                 Ok(has_main) => has_main,
                 Err(err) => return self.offline_or_err(err, &mut report, true),
             };
@@ -1083,7 +1190,7 @@ impl Engine {
             }
         }
         self.note_journal("push", "lfs-push", false)?;
-        let _lfs_sent = match self.repo.lfs_push_ref("main") {
+        let _lfs_sent = match self.repo_for_step(35, 75).lfs_push_ref("main") {
             Ok(sent) => sent,
             Err(err) => {
                 report.git_push_attempted = false;
@@ -1102,10 +1209,12 @@ impl Engine {
         }
         report.git_push_attempted = true;
         self.note_journal("push", "git-push", false)?;
-        if let Err(err) = self
-            .repo
-            .run_ok(&["push", "origin", "main:refs/heads/main"])
-        {
+        let push_args: &[&str] = if self.progress_ctx().is_some() {
+            &["push", "--progress", "origin", "main:refs/heads/main"]
+        } else {
+            &["push", "origin", "main:refs/heads/main"]
+        };
+        if let Err(err) = self.repo_for_step(75, 98).run_ok(push_args) {
             report.pushed = false;
             if is_non_fast_forward_push(&err) {
                 if let Ok(true) = self.repo.fetch_main() {
@@ -1269,12 +1378,13 @@ impl Engine {
         }
         self.note_journal("pull", "fetch", false)?;
         let mut abort = self.abort_during("fetch");
+        let fetch_repo = self.repo_for_step(15, 40);
         let fetched = if known_main {
-            self.repo
+            fetch_repo
                 .fetch_main_known_interruptible(&mut abort)
                 .map(|()| true)
         } else {
-            self.repo.fetch_main_interruptible(&mut abort)
+            fetch_repo.fetch_main_interruptible(&mut abort)
         };
         let has_main = match fetched {
             Ok(has_main) => {
@@ -1303,6 +1413,7 @@ impl Engine {
             return Ok(Some(self.mark_open(report, "merge")?));
         }
         self.note_journal("pull", "merge", false)?;
+        self.emit_step("merge", "変更を反映中", 42);
         self.repo.merge_ff_skip_smudge()?;
         report.merged = true;
         report.steps.push("merge".to_string());
@@ -1320,7 +1431,10 @@ impl Engine {
         self.note_journal("pull", "lfs-fetch", false)?;
         let has_lfs = self.repo.lfs_objects_present()?;
         let mut abort = self.abort_during("lfs-fetch");
-        match self.repo.lfs_fetch_interruptible_if(has_lfs, &mut abort) {
+        match self
+            .repo_for_step(45, 75)
+            .lfs_fetch_interruptible_if(has_lfs, &mut abort)
+        {
             Ok(()) => {
                 report.lfs_fetched = true;
                 report.steps.push("lfs-fetch".to_string());
@@ -1340,7 +1454,7 @@ impl Engine {
             return Ok(());
         }
         self.note_journal("pull", "lfs-checkout", false)?;
-        self.repo.lfs_checkout_if(has_lfs)?;
+        self.repo_for_step(75, 90).lfs_checkout_if(has_lfs)?;
         report.lfs_checked_out = true;
         report.steps.push("lfs-checkout".to_string());
         if self.unity("after:lfs-checkout") {
@@ -1404,11 +1518,13 @@ impl Engine {
             .clone()
             .unwrap_or_else(|| "vrc-get".to_string());
         self.note_journal("pull", "resolve", false)?;
+        self.emit_step("vpm_resolve", "VPM パッケージを復元中", 92);
         match observe_resolve_with(self.repo.path(), &program) {
             Ok(obs) => {
                 report.steps.push("resolve".to_string());
                 if obs.exit_code == Some(0) {
                     report.resolve_state = "ok".to_string();
+                    self.emit_step("vpm_resolve", "VPM パッケージを復元しました", 98);
                 } else {
                     report.resolve_state = "failed".to_string();
                     report.phase = "resolve-failed".to_string();
@@ -1529,6 +1645,7 @@ impl Engine {
                 "退避ブランチがリモートに無いので、main は動かさない",
             ));
         }
+        self.emit_step("restore", "相手の状態を反映中", 50);
         let previous = self.repo.try_rev_parse("HEAD")?;
         self.repo.reset_keep("origin/main")?;
         report.messages.push(format!(
@@ -1573,7 +1690,7 @@ impl Engine {
             .messages
             .push("両方の変更は自動では統合されません。".to_string());
         report.steps.push("commit-tree".to_string());
-        if let Err(err) = self.repo.lfs_push_ref("main") {
+        if let Err(err) = self.repo_for_step(25, 65).lfs_push_ref("main") {
             report.git_push_attempted = false;
             self.disarm_conflict(report);
             report.phase = "pending-push".to_string();
@@ -1582,10 +1699,12 @@ impl Engine {
             return Ok(report.clone());
         }
         report.git_push_attempted = true;
-        if let Err(err) = self
-            .repo
-            .run_ok(&["push", "origin", "main:refs/heads/main"])
-        {
+        let push_args: &[&str] = if self.progress_ctx().is_some() {
+            &["push", "--progress", "origin", "main:refs/heads/main"]
+        } else {
+            &["push", "origin", "main:refs/heads/main"]
+        };
+        if let Err(err) = self.repo_for_step(65, 95).run_ok(push_args) {
             report.pushed = false;
             self.disarm_conflict(report);
             return self.offline_or_err(err, report, true);
@@ -1634,7 +1753,7 @@ impl Engine {
         if !self.confirm_lock(report)? {
             return Ok(report.clone());
         }
-        if let Err(err) = self.repo.lfs_fetch_main() {
+        if let Err(err) = self.repo_for_step(10, 35).lfs_fetch_main() {
             self.release_temporary_if_held(report);
             return Err(err);
         }
@@ -1672,6 +1791,7 @@ impl Engine {
                 operation: report.operation.clone(),
             });
         }
+        self.emit_step("merge", "変更を統合中", 40);
         let oid = match self.repo.ff_to_tree_merge_commit(&tree, &message) {
             Ok(oid) => oid,
             Err(err) => {
@@ -1713,7 +1833,7 @@ impl Engine {
             return Ok(done);
         }
         let has_lfs = self.repo.lfs_objects_present()?;
-        if let Err(err) = self.repo.lfs_checkout_if(has_lfs) {
+        if let Err(err) = self.repo_for_step(45, 65).lfs_checkout_if(has_lfs) {
             self.disarm_conflict(report);
             report.phase = "lfs-incomplete".to_string();
             report
@@ -1724,7 +1844,10 @@ impl Engine {
         }
         report.lfs_checked_out = true;
         if has_lfs {
-            if let Err(err) = self.repo.run_ok(&["lfs", "push", "origin", "main"]) {
+            if let Err(err) = self
+                .repo_for_step(65, 85)
+                .run_ok(&["lfs", "push", "origin", "main"])
+            {
                 report.git_push_attempted = false;
                 self.disarm_conflict(report);
                 report.phase = "pending-push".to_string();
@@ -1740,10 +1863,12 @@ impl Engine {
             return Ok(report.clone());
         }
         report.git_push_attempted = true;
-        if let Err(err) = self
-            .repo
-            .run_ok(&["push", "origin", "main:refs/heads/main"])
-        {
+        let push_args: &[&str] = if self.progress_ctx().is_some() {
+            &["push", "--progress", "origin", "main:refs/heads/main"]
+        } else {
+            &["push", "origin", "main:refs/heads/main"]
+        };
+        if let Err(err) = self.repo_for_step(85, 96).run_ok(push_args) {
             report.pushed = false;
             self.disarm_conflict(report);
             return self.offline_or_err(err, report, true);
@@ -1921,7 +2046,7 @@ impl Engine {
             }
         }
         let committed = self
-            .repo
+            .repo_for_step(5, 15)
             .commit_auto(&self.options.host, &stamp_for_path())?;
         report.committed = committed.created;
         report.messages.extend(committed.warnings);

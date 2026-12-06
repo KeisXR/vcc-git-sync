@@ -75,8 +75,35 @@ impl AppService {
         if self.unity_open(project) {
             return Err(unity_open());
         }
-        let engine = self.engine_for(project)?;
-        let report = self.wait_engine(|| run(&engine)).map_err(plain)?;
+        let ctx = self.progress_context("restore", Some(project));
+        let mut guard = crate::progress::OperationGuard::start(ctx.as_ref(), "復元を準備中");
+        let sub = ctx.as_ref().map(|c| c.subtask());
+        let res = (|| -> Result<RestoreReport> {
+            let engine = self.engine_with(project, move |o| o.progress(sub))?;
+            self.wait_engine(|| run(&engine)).map_err(plain)
+        })();
+        match &res {
+            Ok(report)
+                if (report.outcome == "restored" || report.outcome == "nothing")
+                    && !Engine::is_error_phase(&report.report.phase) =>
+            {
+                guard.finish_ok("復元が完了しました");
+            }
+            Ok(report) => {
+                let detail = report
+                    .report
+                    .messages
+                    .last()
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| report.outcome.clone());
+                guard.finish_err("復元を完了できませんでした", detail);
+            }
+            Err(err) => {
+                guard.finish_err("復元に失敗しました", err.to_string());
+            }
+        }
+        let report = res?;
         if report.report.phase == "synced" || report.report.pushed {
             self.resume(project);
         }

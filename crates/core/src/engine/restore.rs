@@ -254,7 +254,12 @@ impl Engine {
     /// Go back to `target` (or only `paths` of it) as a new commit. Without
     /// `confirm` this is [`Self::restore_plan`] with `outcome: preview`.
     pub fn restore(&self, target: &str, paths: &[String], confirm: bool) -> Result<RestoreReport> {
-        self.with_lock(|engine| engine.restore_inner(target, paths, confirm, None))
+        if !confirm {
+            return self.with_lock(|engine| engine.restore_inner(target, paths, confirm, None));
+        }
+        let mut guard = crate::progress::OperationGuard::start(self.progress_ctx(), "復元を準備中");
+        let res = self.with_lock(|engine| engine.restore_inner(target, paths, confirm, None));
+        Self::finish_restore_guard(&mut guard, res)
     }
 
     /// [`Self::restore`] with `confirm`, but only on the state the confirmed
@@ -276,8 +281,45 @@ impl Engine {
         paths: &[String],
         expected_head: &str,
     ) -> Result<RestoreReport> {
-        let expected = expected_oid(expected_head)?;
-        self.with_lock(|engine| engine.restore_inner(target, paths, true, Some(&expected)))
+        let mut guard = crate::progress::OperationGuard::start(self.progress_ctx(), "復元を準備中");
+        let expected = match expected_oid(expected_head) {
+            Ok(oid) => oid,
+            Err(err) => {
+                guard.finish_err("復元に失敗しました", err.to_string());
+                return Err(err);
+            }
+        };
+        let res =
+            self.with_lock(|engine| engine.restore_inner(target, paths, true, Some(&expected)));
+        Self::finish_restore_guard(&mut guard, res)
+    }
+
+    fn finish_restore_guard(
+        guard: &mut crate::progress::OperationGuard,
+        res: Result<RestoreReport>,
+    ) -> Result<RestoreReport> {
+        match &res {
+            Ok(report)
+                if (report.outcome == "restored" || report.outcome == "nothing")
+                    && !Self::is_error_phase(&report.report.phase) =>
+            {
+                guard.finish_ok("復元が完了しました");
+            }
+            Ok(report) => {
+                let detail = report
+                    .report
+                    .messages
+                    .last()
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| report.outcome.clone());
+                guard.finish_err("復元を完了できませんでした", detail);
+            }
+            Err(err) => {
+                guard.finish_err("復元に失敗しました", err.to_string());
+            }
+        }
+        res
     }
 
     fn target_commit(&self, spec: &str) -> Result<String> {
@@ -531,7 +573,7 @@ impl Engine {
         self.ensure_disk()?;
 
         // 1. The usual sync, so the state just before the restore is on the server.
-        let mut synced = self.pull_inner(false)?;
+        let mut synced = self.with_progress_step(5, 25).pull_inner(false)?;
         // What the server had must already be in the confirmed plan. Checked
         // before this PC sends anything (its own commits are not on
         // origin/main yet, so they do not count) and before the lock. When
@@ -546,7 +588,7 @@ impl Engine {
         let unsent = synced.ahead > 0 || synced.unpushed > 0 || synced.phase == "pending-push";
         if unsent && (synced.phase == "pending-push" || !stops_restore(&synced.phase)) {
             let mut steps = std::mem::take(&mut synced.steps);
-            let mut pushed = self.push_inner()?;
+            let mut pushed = self.with_progress_step(25, 45).push_inner()?;
             steps.append(&mut pushed.steps);
             pushed.steps = steps;
             pushed.committed = pushed.committed || synced.committed;
@@ -630,7 +672,7 @@ impl Engine {
         }
         let manifests_before = manifest_hashes(self.repo.path())?;
         self.note_restore("lfs-fetch", &target, &head)?;
-        if let Err(err) = self.repo.lfs_fetch_commit(&target) {
+        if let Err(err) = self.repo_for_step(45, 65).lfs_fetch_commit(&target) {
             self.release_temporary_if_held(&mut report);
             self.clear_journal()?;
             report
@@ -677,6 +719,7 @@ impl Engine {
             });
         }
         self.note_restore("merge", &target, &head)?;
+        self.emit_step("restore", "過去の時点を復元中", 68);
         if let Err(err) = self.repo.fast_forward_to(&commit) {
             // Git refused before writing anything (an untracked file in the way).
             self.release_temporary_if_held(&mut report);
@@ -703,7 +746,7 @@ impl Engine {
 
         // 6. Write the LFS contents.
         self.note_restore("lfs-checkout", &target, &head)?;
-        if let Err(err) = self.repo.lfs_checkout() {
+        if let Err(err) = self.repo_for_step(70, 82).lfs_checkout() {
             report.phase = "lfs-incomplete".to_string();
             report.messages.push(format!(
                 "LFS のファイルの書き出しに失敗しました: {err}。戻した記録はこの PC にあり、まだ送っていません。Unity を閉じたまま sync pull でファイルをそろえてから、sync push で送ってください。"
@@ -716,7 +759,7 @@ impl Engine {
 
         // 7. Send it like any other commit (no force).
         self.note_restore("lfs-push", &target, &head)?;
-        if let Err(err) = self.repo.lfs_push_ref("main") {
+        if let Err(err) = self.repo_for_step(82, 92).lfs_push_ref("main") {
             report.git_push_attempted = false;
             report.phase = "pending-push".to_string();
             report.messages.push(format!(
@@ -732,10 +775,12 @@ impl Engine {
         }
         report.git_push_attempted = true;
         self.note_restore("git-push", &target, &head)?;
-        if let Err(err) = self
-            .repo
-            .run_ok(&["push", "origin", "main:refs/heads/main"])
-        {
+        let push_args: &[&str] = if self.progress_ctx().is_some() {
+            &["push", "--progress", "origin", "main:refs/heads/main"]
+        } else {
+            &["push", "origin", "main:refs/heads/main"]
+        };
+        if let Err(err) = self.repo_for_step(92, 97).run_ok(push_args) {
             report.pushed = false;
             let report = self.offline_or_err(err, &mut report, true)?;
             return Ok(done(report, plan));

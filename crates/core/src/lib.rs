@@ -23,6 +23,7 @@ pub mod onboard;
 pub mod packages;
 pub mod pathsafe;
 pub mod process;
+pub mod progress;
 pub mod redact;
 pub mod registry;
 pub mod sandbox;

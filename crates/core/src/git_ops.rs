@@ -282,6 +282,7 @@ pub struct Repo {
     /// Server URLs the user allowed for plain http (see [`crate::transport`]).
     plain_http_ok: Vec<String>,
     unity_gate: Option<UnityProbe>,
+    progress: Option<crate::progress::ProgressContext>,
 }
 
 pub fn new_install_id() -> String {
@@ -346,6 +347,16 @@ pub fn clone_repository_with_token(
     url: &str,
     dest: &Path,
     token: Option<(&str, &[String])>,
+) -> Result<Repo> {
+    clone_repository_with_progress(url, dest, token, None)
+}
+
+/// [`clone_repository_with_token`] with optional real-time progress updates.
+pub fn clone_repository_with_progress(
+    url: &str,
+    dest: &Path,
+    token: Option<(&str, &[String])>,
+    progress: Option<crate::progress::ProgressContext>,
 ) -> Result<Repo> {
     validate_remote_url(url)?;
     if let Some((token, _)) = token {
@@ -430,8 +441,41 @@ pub fn clone_repository_with_token(
         if cfg!(windows) {
             cmd.args(["--config", "core.longpaths=true"]);
         }
+        if progress.is_some() {
+            cmd.arg("--progress");
+        }
         cmd.args(["--", url, dest_arg]);
-        let output = cmd.output().map_err(|e| Error::io(parent, e))?;
+        let output = if let Some(ctx) = &progress {
+            ctx.emit_stage("clone", "リポジトリを取得中", 0, None, None, None, Some(0));
+            let mut on_stderr = |seg: &str| {
+                if let Some(g) = crate::progress::parse_git_progress_segment(seg) {
+                    let pct = crate::progress::map_git_command_percent(false, &g);
+                    ctx.emit_stage(
+                        "clone",
+                        "リポジトリを取得中",
+                        g.current.unwrap_or(0),
+                        g.total,
+                        None,
+                        None,
+                        Some(pct),
+                    );
+                }
+            };
+            crate::process::output_with_progress(
+                &mut cmd,
+                std::time::Duration::from_millis(80),
+                &mut || false,
+                crate::process::ProgressStream {
+                    lfs_progress_path: None,
+                    on_stderr_segment: Some(&mut on_stderr),
+                    on_lfs_line: None,
+                },
+            )
+            .map_err(|e| Error::io(parent, e))?
+            .ok_or_else(|| Error::message("clone aborted"))?
+        } else {
+            cmd.output().map_err(|e| Error::io(parent, e))?
+        };
         if output.status.success() {
             last = None;
             break;
@@ -450,6 +494,17 @@ pub fn clone_repository_with_token(
         return Err(err);
     }
     install_lfs_local(dest)?;
+    if let Some(ctx) = &progress {
+        ctx.emit_stage(
+            "clone",
+            "リポジトリを取得中",
+            1,
+            Some(1),
+            None,
+            None,
+            Some(100),
+        );
+    }
     match token {
         Some((token, plain_http)) => {
             Repo::open(dest)?.with_http_token_allowing(token.to_string(), plain_http)
@@ -531,7 +586,13 @@ impl Repo {
             token_hosts: Vec::new(),
             plain_http_ok: Vec::new(),
             unity_gate: None,
+            progress: None,
         })
+    }
+
+    pub fn with_progress(mut self, progress: Option<crate::progress::ProgressContext>) -> Self {
+        self.progress = progress;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -664,6 +725,9 @@ impl Repo {
         if !message_ok(message) {
             return Err(Error::message("commit message is empty or starts with '-'"));
         }
+        if let Some(ctx) = &self.progress {
+            ctx.emit_stage("commit", "変更を集計・記録中", 0, None, None, None, Some(0));
+        }
         let warnings = self.prepare_packages(track_packages_content)?;
         let fresh_manifests = self.stage_all_preserving_tracked_manifests()?;
         if self.staged_symlink()? {
@@ -677,14 +741,38 @@ impl Repo {
         // files that are ignored or restored, and misses generated files.
         let staged = self.run_ok(&["diff", "--cached", "--name-status", "--no-renames", "-z"])?;
         if staged.stdout.is_empty() {
+            if let Some(ctx) = &self.progress {
+                ctx.emit_stage(
+                    "commit",
+                    "変更を集計・記録中",
+                    0,
+                    Some(0),
+                    None,
+                    None,
+                    Some(100),
+                );
+            }
             return Ok(CommitReport {
                 created: false,
                 head: self.try_rev_parse("HEAD")?,
                 warnings,
             });
         }
+        let (changed, deleted) = staged_file_counts(&staged.stdout);
+        let staged_count = u64::from(changed + deleted);
+        let total_staged = Some(staged_count);
+        if let Some(ctx) = &self.progress {
+            ctx.emit_stage(
+                "commit",
+                "変更を記録中",
+                0,
+                total_staged,
+                None,
+                None,
+                Some(50),
+            );
+        }
         let message = if let Some((host, stamp)) = auto {
-            let (changed, deleted) = staged_file_counts(&staged.stdout);
             format!("auto: {host} {stamp} (+{changed}/-{deleted} files)")
         } else {
             message.to_string()
@@ -713,6 +801,17 @@ impl Repo {
                 args.extend(refreshed);
                 self.run_ok(&args)?;
             }
+        }
+        if let Some(ctx) = &self.progress {
+            ctx.emit_stage(
+                "commit",
+                "変更を記録しました",
+                staged_count,
+                total_staged,
+                None,
+                None,
+                Some(100),
+            );
         }
         Ok(CommitReport {
             created: true,
@@ -1568,16 +1667,27 @@ impl Repo {
 
     fn push_main_non_force(&self, lock_oid: &str) -> Result<bool> {
         self.require_lock_still(lock_oid)?;
+        let push_args: &[&str] = if self.progress.is_some() {
+            &["push", "--progress", "origin", "main:refs/heads/main"]
+        } else {
+            &["push", "origin", "main:refs/heads/main"]
+        };
         match self.ls_remote("refs/heads/main")? {
             None => {
-                self.lfs_push_if_needed()?;
+                self.clone()
+                    .with_progress(self.progress.as_ref().map(|p| p.step(0, 65)))
+                    .lfs_push_if_needed()?;
                 self.require_lock_still(lock_oid)?;
-                self.run_ok(&["push", "origin", "main:refs/heads/main"])?;
+                self.clone()
+                    .with_progress(self.progress.as_ref().map(|p| p.step(65, 100)))
+                    .run_ok(push_args)?;
                 self.require_lock_still(lock_oid)?;
                 Ok(true)
             }
             Some(remote_oid) => {
-                self.fetch_main()?;
+                self.clone()
+                    .with_progress(self.progress.as_ref().map(|p| p.step(0, 15)))
+                    .fetch_main()?;
                 let (behind, ahead) = self.counts()?;
                 if behind > 0 {
                     return Err(Error::RemoteHistory { remote_oid });
@@ -1586,9 +1696,14 @@ impl Repo {
                     self.require_lock_still(lock_oid)?;
                     return Ok(false);
                 }
-                self.lfs_push_if_needed()?;
+                self.clone()
+                    .with_progress(self.progress.as_ref().map(|p| p.step(15, 70)))
+                    .lfs_push_if_needed()?;
                 self.require_lock_still(lock_oid)?;
-                let out = self.run(&["push", "origin", "main:refs/heads/main"])?;
+                let out = self
+                    .clone()
+                    .with_progress(self.progress.as_ref().map(|p| p.step(70, 100)))
+                    .run(push_args)?;
                 if out.status != 0 {
                     return Err(git_failure(out));
                 }
@@ -1802,7 +1917,11 @@ impl Repo {
     /// Fetch `origin/main` when the caller already knows `refs/heads/main`
     /// exists on `origin` (for example right after `ls-remote` or `push`).
     pub(crate) fn fetch_main_known(&self) -> Result<()> {
-        self.run_ok(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC])?;
+        if self.progress.is_some() {
+            self.run_ok(&["fetch", "--progress", "--prune", "origin", MAIN_FETCH_SPEC])?;
+        } else {
+            self.run_ok(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC])?;
+        }
         Ok(())
     }
 
@@ -2286,7 +2405,15 @@ impl Repo {
         &self,
         abort: &mut dyn FnMut() -> bool,
     ) -> Result<()> {
-        self.run_interruptible(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC], &[], abort)?;
+        if self.progress.is_some() {
+            self.run_interruptible(
+                &["fetch", "--progress", "--prune", "origin", MAIN_FETCH_SPEC],
+                &[],
+                abort,
+            )?;
+        } else {
+            self.run_interruptible(&["fetch", "--prune", "origin", MAIN_FETCH_SPEC], &[], abort)?;
+        }
         Ok(())
     }
 
@@ -2583,8 +2710,23 @@ impl Repo {
                 });
             }
         }
+        let progress_meta = self
+            .progress
+            .as_ref()
+            .and_then(|ctx| progress_command_spec(args).map(|spec| (ctx, spec)));
+        let lfs_temp = if progress_meta
+            .as_ref()
+            .is_some_and(|(_, spec)| spec.uses_lfs_log)
+        {
+            crate::progress::TempProgressFile::new().ok()
+        } else {
+            None
+        };
         let mut cmd = self.git_command();
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(tmp) = &lfs_temp {
+            cmd.env("GIT_LFS_PROGRESS", tmp.path());
+        }
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
@@ -2634,7 +2776,102 @@ impl Repo {
         // callers that pass one (fetch, lfs fetch) can be stopped here; every
         // other step runs to completion. Grandchildren (git-lfs, transports)
         // are not killed and may outlive the child; they only touch .git.
-        let output = if let Some(check) = abort.as_mut() {
+        let output = if let Some((ctx, spec)) = progress_meta {
+            ctx.emit_stage(spec.stage, spec.label, 0, None, None, None, Some(0));
+            let last_cur = std::cell::Cell::new(0u64);
+            let last_tot = std::cell::Cell::new(None::<u64>);
+            let last_bytes_done = std::cell::Cell::new(None::<u64>);
+            let last_bytes_tot = std::cell::Cell::new(None::<u64>);
+            let mut on_stderr = |seg: &str| {
+                if let Some(g) = crate::progress::parse_git_progress_segment(seg) {
+                    let pct = crate::progress::map_git_command_percent(spec.is_push, &g);
+                    if let Some(cur) = g.current {
+                        last_cur.set(cur);
+                    }
+                    if let Some(tot) = g.total {
+                        last_tot.set(Some(tot));
+                    }
+                    ctx.emit_stage(
+                        spec.stage,
+                        spec.label,
+                        g.current.unwrap_or_else(|| last_cur.get()),
+                        g.total.or_else(|| last_tot.get()),
+                        last_bytes_done.get(),
+                        last_bytes_tot.get(),
+                        Some(pct),
+                    );
+                }
+            };
+            let mut on_lfs = |line: &str| {
+                if let Some(lfs) = crate::progress::parse_lfs_progress_line(line) {
+                    let msg = match lfs.direction {
+                        crate::progress::LfsDirection::Download => "大容量ファイル (LFS) を取得中",
+                        crate::progress::LfsDirection::Upload => "大容量ファイル (LFS) を送信中",
+                        crate::progress::LfsDirection::Checkout => "大容量ファイル (LFS) を展開中",
+                    };
+                    last_cur.set(lfs.files_done);
+                    last_tot.set(Some(lfs.files_total));
+                    last_bytes_done.set(Some(lfs.bytes_done));
+                    last_bytes_tot.set(Some(lfs.bytes_total));
+                    ctx.emit_stage(
+                        lfs.direction.stage(),
+                        msg,
+                        lfs.files_done,
+                        Some(lfs.files_total),
+                        Some(lfs.bytes_done),
+                        Some(lfs.bytes_total),
+                        lfs.percent,
+                    );
+                }
+            };
+            let has_abort = abort.is_some();
+            let poll = if has_abort {
+                ABORT_POLL
+            } else {
+                std::time::Duration::from_millis(80)
+            };
+            let mut never_stop = || false;
+            let stop_cb: &mut dyn FnMut() -> bool = match abort.as_mut() {
+                Some(check) => &mut **check,
+                None => &mut never_stop,
+            };
+            let wait_res = crate::process::wait_with_progress(
+                child,
+                poll,
+                stop_cb,
+                crate::process::ProgressStream {
+                    lfs_progress_path: lfs_temp.as_ref().map(|t| t.path()),
+                    on_stderr_segment: Some(&mut on_stderr),
+                    on_lfs_line: lfs_temp
+                        .as_ref()
+                        .map(|_| &mut on_lfs as &mut dyn FnMut(&str)),
+                },
+            )
+            .map_err(|err| Error::io(&self.path, err))?;
+            match wait_res {
+                Some(output) => {
+                    if output.status.success() {
+                        let tot = last_tot.get();
+                        let b_tot = last_bytes_tot.get();
+                        ctx.emit_stage(
+                            spec.stage,
+                            spec.label,
+                            last_cur.get().max(tot.unwrap_or(1)),
+                            tot.or(Some(1)),
+                            b_tot.or_else(|| last_bytes_done.get()),
+                            b_tot,
+                            Some(100),
+                        );
+                    }
+                    output
+                }
+                None => {
+                    return Err(Error::UnityInterrupted {
+                        operation: args.join(" "),
+                    });
+                }
+            }
+        } else if let Some(check) = abort.as_mut() {
             match crate::process::wait_with_stop(child, ABORT_POLL, check)
                 .map_err(|err| Error::io(&self.path, err))?
             {
@@ -2735,7 +2972,9 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["remote", "add", "origin", url] => remote_url_ok(url),
         ["ls-remote", "origin", name] => remote_ref_ok(name),
         ["fetch", "origin", spec] => fetch_spec_ok(spec),
+        ["fetch", "--progress", "origin", spec] => fetch_spec_ok(spec),
         ["fetch", "--prune", "origin", spec] => fetch_spec_ok(spec),
+        ["fetch", "--progress", "--prune", "origin", spec] => fetch_spec_ok(spec),
         ["log", "-1", "--format=%B", "refs/vcc-git-sync-remote/lock"] => true,
         ["log", "-1", "--format=%cI", "HEAD"] => true,
         ["merge", "--ff-only", rev] if *rev == "origin/main" || is_oid(rev) => true,
@@ -2766,6 +3005,7 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         }
         ["branch", name, "main"] => conflict_name_ok(name),
         ["push", "origin", "main:refs/heads/main"] => true,
+        ["push", "--progress", "origin", "main:refs/heads/main"] => true,
         ["push", lease, "origin", spec] => push_lease_ok(lease, spec),
         ["push", "--no-verify", lease, "origin", spec] => {
             push_lease_ok(lease, spec) && spec.ends_with(&format!(":{LOCK_REF}"))
@@ -3126,6 +3366,49 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
 
 fn lfs_command_missing(output: &GitOutput) -> bool {
     lfs_text_missing(&output.combined())
+}
+
+struct ProgressCommandSpec {
+    stage: &'static str,
+    label: &'static str,
+    is_push: bool,
+    uses_lfs_log: bool,
+}
+
+fn progress_command_spec(args: &[&str]) -> Option<ProgressCommandSpec> {
+    match args {
+        ["fetch", "--progress", ..] => Some(ProgressCommandSpec {
+            stage: "fetch",
+            label: "履歴・変更を取得中",
+            is_push: false,
+            uses_lfs_log: false,
+        }),
+        ["push", "--progress", ..] => Some(ProgressCommandSpec {
+            stage: "push",
+            label: "履歴を送信中",
+            is_push: true,
+            uses_lfs_log: false,
+        }),
+        ["lfs", "fetch", ..] => Some(ProgressCommandSpec {
+            stage: "lfs_download",
+            label: "大容量ファイル (LFS) を取得中",
+            is_push: false,
+            uses_lfs_log: true,
+        }),
+        ["lfs", "checkout", ..] => Some(ProgressCommandSpec {
+            stage: "lfs_checkout",
+            label: "大容量ファイル (LFS) を展開中",
+            is_push: false,
+            uses_lfs_log: true,
+        }),
+        ["lfs", "push", ..] => Some(ProgressCommandSpec {
+            stage: "lfs_upload",
+            label: "大容量ファイル (LFS) を送信中",
+            is_push: true,
+            uses_lfs_log: true,
+        }),
+        _ => None,
+    }
 }
 
 fn network_command(args: &[&str]) -> bool {
