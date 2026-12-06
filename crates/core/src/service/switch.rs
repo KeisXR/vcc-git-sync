@@ -191,8 +191,30 @@ impl AppService {
             out.registry = Some(registry);
             return Ok(out);
         }
-        let engine = self.engine_for(&path)?;
-        let check = engine.switch_off_commit()?;
+        let ctx = if mode == "ask" {
+            None
+        } else {
+            self.progress_context("switch_off", Some(&path))
+        };
+        let mut guard = crate::progress::OperationGuard::start(
+            ctx.as_ref(),
+            if mode == "push" {
+                "未送信の変更を送信中"
+            } else {
+                "同期をオフにしています"
+            },
+        );
+        let engine = self.engine_with(&path, {
+            let sub = ctx.as_ref().map(|c| c.subtask());
+            move |o| o.progress(sub)
+        })?;
+        let check = match engine.switch_off_commit() {
+            Ok(check) => check,
+            Err(err) => {
+                guard.finish_err("同期をオフにできませんでした", err.to_string());
+                return Err(err);
+            }
+        };
         out.unpushed = check.report.unpushed;
         out.last_commit_at = check.last_commit_at.clone();
         out.committed = check.report.committed;
@@ -208,6 +230,7 @@ impl AppService {
                 "push" if out.conflict => {
                     out.state = "failed".to_string();
                     out.message = "競合で一時停止中のため送れません。オンのままです。先に競合を解決するか、「未送信のまま止める」を選んでください。".to_string();
+                    guard.finish_err("同期をオフにできませんでした", out.message.clone());
                     return Ok(out);
                 }
                 "push" => match send_first(&engine) {
@@ -228,6 +251,7 @@ impl AppService {
                                 .map(|text| format!("{text} "))
                                 .unwrap_or_default()
                         );
+                        guard.finish_err("同期をオフにできませんでした", out.message.clone());
                         return Ok(out);
                     }
                     Err(err) => {
@@ -235,13 +259,28 @@ impl AppService {
                         out.message = format!(
                             "送信できなかったので、オンのままです（{err}）。「未送信のまま止める」も選べます。"
                         );
+                        guard.finish_err("同期をオフにできませんでした", out.message.clone());
                         return Ok(out);
                     }
                 },
                 _ => {}
             }
         }
-        let registry = self.write_switch(&path, false)?;
+        if ctx.is_none() {
+            // `mode == "ask"` with no unsent changes only emits once we actually release & switch off.
+            let release_ctx = self.progress_context("switch_off", Some(&path));
+            guard = crate::progress::OperationGuard::start(
+                release_ctx.as_ref(),
+                "同期をオフにしています",
+            );
+        }
+        let registry = match self.write_switch(&path, false) {
+            Ok(reg) => reg,
+            Err(err) => {
+                guard.finish_err("同期をオフにできませんでした", err.to_string());
+                return Err(err);
+            }
+        };
         let record = OffRecord {
             unpushed: out.unpushed,
             last_commit_at: out.last_commit_at.clone(),
@@ -281,6 +320,7 @@ impl AppService {
         out.state = "off".to_string();
         out.message = message;
         out.registry = Some(registry);
+        guard.finish_ok("同期をオフにしました");
         drop(hold);
         Ok(out)
     }
@@ -304,20 +344,34 @@ impl AppService {
         }
         let hold = self.hold_project(&path)?;
         let registry = self.write_switch(&path, true)?;
-        let resumed = self.engine_for(&path).and_then(|engine| {
-            // Journal and pre-checks first (a hand-made Git change while off),
-            // then fetch and compare. A divergence is saved, not merged.
-            let _ = engine.status();
-            engine.resume()
-        });
+        let ctx = self.progress_context("switch_on", Some(&path));
+        let mut guard = crate::progress::OperationGuard::start(ctx.as_ref(), "同期を再開中");
+        let sub = ctx.as_ref().map(|c| c.subtask());
+        let resumed = self
+            .engine_with(&path, move |o| o.progress(sub))
+            .and_then(|engine| {
+                // Journal and pre-checks first (a hand-made Git change while off),
+                // then fetch and compare. A divergence is saved, not merged.
+                let _ = engine.status();
+                engine.resume()
+            });
         let (message, resume) = match resumed {
-            Ok(report) => (resume_text(&report), Some(report)),
-            Err(err) => (
-                format!(
+            Ok(report) => {
+                let text = resume_text(&report);
+                if Engine::is_error_phase(&report.phase) {
+                    guard.finish_err("同期の再開を確認できませんでした", text.clone());
+                } else {
+                    guard.finish_ok("同期をオンにしました");
+                }
+                (text, Some(report))
+            }
+            Err(err) => {
+                let text = format!(
                     "同期オンを記録しました。再開前の確認は完了していません（{err}）。自動同期が続けて試します。"
-                ),
-                None,
-            ),
+                );
+                guard.finish_err("同期の再開を確認できませんでした", text.clone());
+                (text, None)
+            }
         };
         drop(hold);
         Ok(SwitchOnReport {

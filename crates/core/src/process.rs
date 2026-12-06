@@ -211,6 +211,191 @@ pub fn wait_with_stop(
     }
 }
 
+/// Optional callbacks and temp log path used by [`output_with_progress`] /
+/// [`wait_with_progress`].
+#[derive(Default)]
+pub struct ProgressStream<'a> {
+    pub lfs_progress_path: Option<&'a std::path::Path>,
+    pub on_stderr_segment: Option<&'a mut dyn FnMut(&str)>,
+    pub on_lfs_line: Option<&'a mut dyn FnMut(&str)>,
+}
+
+/// Spawns `cmd` with piped stdout/stderr and streams progress while checking `stop`.
+pub fn output_with_progress(
+    cmd: &mut Command,
+    poll: Duration,
+    stop: &mut dyn FnMut() -> bool,
+    stream: ProgressStream<'_>,
+) -> io::Result<Option<Output>> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn()?;
+    wait_with_progress(child, poll, stop, stream)
+}
+
+/// Variant of [`wait_with_stop`] that streams stderr `\r`/`\n` segments and
+/// tails `lfs_progress_path` lines while collecting full stdout and stderr.
+pub fn wait_with_progress(
+    mut child: Child,
+    poll: Duration,
+    stop: &mut dyn FnMut() -> bool,
+    mut stream: ProgressStream<'_>,
+) -> io::Result<Option<Output>> {
+    use std::fs::File;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let out = {
+        let pipe = child.stdout.take();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+
+    let stream_stderr = stream.on_stderr_segment.is_some();
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let err = {
+        let pipe = child.stderr.take();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let Some(mut pipe) = pipe else {
+                return buf;
+            };
+            if !stream_stderr {
+                let _ = pipe.read_to_end(&mut buf);
+                return buf;
+            }
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let slice = &chunk[..n];
+                        buf.extend_from_slice(slice);
+                        let _ = err_tx.send(slice.to_vec());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            buf
+        })
+    };
+
+    let mut stderr_pending: Vec<u8> = Vec::new();
+    let mut lfs_offset: u64 = 0;
+    let mut rx_open = stream_stderr;
+    let mut last_lfs_poll = Instant::now()
+        .checked_sub(poll)
+        .unwrap_or_else(Instant::now);
+
+    let emit_stderr_segments =
+        |pending: &mut Vec<u8>, flush_tail: bool, cb: &mut Option<&mut dyn FnMut(&str)>| {
+            let Some(cb) = cb.as_mut() else {
+                pending.clear();
+                return;
+            };
+            while let Some(pos) = pending.iter().position(|&b| b == b'\r' || b == b'\n') {
+                let seg = String::from_utf8_lossy(&pending[..pos]).into_owned();
+                if !seg.trim().is_empty() {
+                    (**cb)(&seg);
+                }
+                pending.drain(..=pos);
+            }
+            if flush_tail && !pending.is_empty() {
+                let seg = String::from_utf8_lossy(pending).into_owned();
+                if !seg.trim().is_empty() {
+                    (**cb)(&seg);
+                }
+                pending.clear();
+            }
+        };
+
+    let poll_lfs = |offset: &mut u64, flush_tail: bool, cb: &mut Option<&mut dyn FnMut(&str)>| {
+        let (Some(path), Some(cb)) = (stream.lfs_progress_path, cb.as_mut()) else {
+            return;
+        };
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(*offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+            return;
+        }
+        let consume_len = if flush_tail {
+            buf.len()
+        } else {
+            match buf.iter().rposition(|&b| b == b'\n') {
+                Some(pos) => pos + 1,
+                None => return,
+            }
+        };
+        let text = String::from_utf8_lossy(&buf[..consume_len]);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                (**cb)(trimmed);
+            }
+        }
+        *offset += consume_len as u64;
+    };
+
+    loop {
+        if rx_open {
+            match err_rx.recv_timeout(poll) {
+                Ok(chunk) => {
+                    stderr_pending.extend_from_slice(&chunk);
+                    while let Ok(more) = err_rx.try_recv() {
+                        stderr_pending.extend_from_slice(&more);
+                    }
+                    emit_stderr_segments(&mut stderr_pending, false, &mut stream.on_stderr_segment);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    rx_open = false;
+                }
+            }
+        } else {
+            thread::sleep(poll);
+        }
+
+        if stream.lfs_progress_path.is_some() && last_lfs_poll.elapsed() >= poll {
+            poll_lfs(&mut lfs_offset, false, &mut stream.on_lfs_line);
+            last_lfs_poll = Instant::now();
+        }
+
+        if let Some(status) = child.try_wait()? {
+            let stdout = out.join().unwrap_or_default();
+            let stderr = err.join().unwrap_or_default();
+            while let Ok(more) = err_rx.try_recv() {
+                stderr_pending.extend_from_slice(&more);
+            }
+            emit_stderr_segments(&mut stderr_pending, true, &mut stream.on_stderr_segment);
+            poll_lfs(&mut lfs_offset, true, &mut stream.on_lfs_line);
+            return Ok(Some(Output {
+                status,
+                stdout,
+                stderr,
+            }));
+        }
+
+        if stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out.join();
+            let _ = err.join();
+            return Ok(None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod stop_tests {
     use super::*;

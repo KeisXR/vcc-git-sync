@@ -59,6 +59,15 @@ pub fn sandbox_mark_path(dest: &Path) -> Result<PathBuf> {
 /// `Library`, `Temp`, `Logs`, and `obj` at the project root are left behind.
 /// Symlinks are not recreated, so later writes cannot escape through them.
 pub fn sandbox_copy(source: &Path, dest: Option<&Path>) -> Result<SandboxCopy> {
+    sandbox_copy_with_progress(source, dest, None)
+}
+
+/// [`sandbox_copy`] with optional real-time file and byte copy progress updates.
+pub fn sandbox_copy_with_progress(
+    source: &Path,
+    dest: Option<&Path>,
+    progress: Option<&crate::progress::ProgressContext>,
+) -> Result<SandboxCopy> {
     let source_meta = fs::symlink_metadata(source).map_err(|e| Error::io(source, e))?;
     if !source_meta.is_dir() {
         return Err(Error::message(format!(
@@ -100,6 +109,21 @@ pub fn sandbox_copy(source: &Path, dest: Option<&Path>) -> Result<SandboxCopy> {
             mark_path.display()
         )));
     }
+    let mut tracker = if let Some(ctx) = progress {
+        let (files_total, bytes_total) = count_tree_totals(source, true)?;
+        let mut t = CopyTracker {
+            ctx,
+            files_total,
+            bytes_total,
+            files_done: 0,
+            bytes_done: 0,
+            last_emit: std::time::Instant::now(),
+        };
+        t.emit(true);
+        Some(t)
+    } else {
+        None
+    };
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
@@ -113,6 +137,7 @@ pub fn sandbox_copy(source: &Path, dest: Option<&Path>) -> Result<SandboxCopy> {
         true,
         &mut files_copied,
         &mut skipped_symlinks,
+        tracker.as_mut(),
     );
     if let Err(err) = copy_result {
         let _ = fs::remove_dir_all(&dest);
@@ -121,6 +146,9 @@ pub fn sandbox_copy(source: &Path, dest: Option<&Path>) -> Result<SandboxCopy> {
     if let Err(err) = neutralize_copied_git(&dest) {
         let _ = fs::remove_dir_all(&dest);
         return Err(err);
+    }
+    if let Some(t) = tracker.as_mut() {
+        t.emit(true);
     }
 
     let mark = SandboxMark {
@@ -359,12 +387,81 @@ fn is_empty_dir(path: &Path) -> Result<bool> {
     Ok(entries.next().is_none())
 }
 
+struct CopyTracker<'a> {
+    ctx: &'a crate::progress::ProgressContext,
+    files_total: u64,
+    bytes_total: u64,
+    files_done: u64,
+    bytes_done: u64,
+    last_emit: std::time::Instant,
+}
+
+impl CopyTracker<'_> {
+    fn emit(&mut self, force: bool) {
+        if !force && self.last_emit.elapsed() < std::time::Duration::from_millis(120) {
+            return;
+        }
+        let pct = if self.bytes_total > 0 {
+            ((self.bytes_done.min(self.bytes_total) as u128 * 100) / self.bytes_total as u128)
+                .min(100) as u8
+        } else if self.files_total > 0 {
+            ((self.files_done.min(self.files_total) as u128 * 100) / self.files_total as u128)
+                .min(100) as u8
+        } else {
+            100
+        };
+        self.ctx.emit_stage(
+            "copy",
+            "プロジェクトファイルを複製中",
+            self.files_done,
+            Some(self.files_total),
+            Some(self.bytes_done),
+            Some(self.bytes_total),
+            Some(pct),
+        );
+        self.last_emit = std::time::Instant::now();
+    }
+}
+
+fn count_tree_totals(src: &Path, at_root: bool) -> Result<(u64, u64)> {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let entries = fs::read_dir(src).map_err(|e| Error::io(src, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(src, e))?;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if at_root
+            && EXCLUDED_ROOT_DIRS
+                .iter()
+                .any(|ex| name_text.eq_ignore_ascii_case(ex))
+        {
+            continue;
+        }
+        let from = entry.path();
+        let meta = fs::symlink_metadata(&from).map_err(|e| Error::io(&from, e))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let (sub_files, sub_bytes) = count_tree_totals(&from, false)?;
+            files = files.saturating_add(sub_files);
+            bytes = bytes.saturating_add(sub_bytes);
+        } else if meta.is_file() {
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+    Ok((files, bytes))
+}
+
 fn copy_tree(
     src: &Path,
     dst: &Path,
     at_root: bool,
     files_copied: &mut u64,
     skipped_symlinks: &mut Vec<String>,
+    mut tracker: Option<&mut CopyTracker<'_>>,
 ) -> Result<()> {
     let entries = fs::read_dir(src).map_err(|e| Error::io(src, e))?;
     for entry in entries {
@@ -387,16 +484,27 @@ fn copy_tree(
         }
         if meta.is_dir() {
             fs::create_dir(&to).map_err(|e| Error::io(&to, e))?;
-            copy_tree(&from, &to, false, files_copied, skipped_symlinks)?;
+            copy_tree(
+                &from,
+                &to,
+                false,
+                files_copied,
+                skipped_symlinks,
+                tracker.as_deref_mut(),
+            )?;
         } else if meta.is_file() {
-            copy_file(&from, &to)?;
+            copy_file(&from, &to, tracker.as_deref_mut())?;
             *files_copied += 1;
+            if let Some(t) = tracker.as_deref_mut() {
+                t.files_done = t.files_done.saturating_add(1);
+                t.emit(false);
+            }
         }
     }
     Ok(())
 }
 
-fn copy_file(from: &Path, to: &Path) -> Result<()> {
+fn copy_file(from: &Path, to: &Path, mut tracker: Option<&mut CopyTracker<'_>>) -> Result<()> {
     let mut input = File::open(from).map_err(|e| Error::io(from, e))?;
     let mut output = File::create(to).map_err(|e| Error::io(to, e))?;
     let mut buf = [0u8; 64 * 1024];
@@ -406,6 +514,10 @@ fn copy_file(from: &Path, to: &Path) -> Result<()> {
             break;
         }
         output.write_all(&buf[..n]).map_err(|e| Error::io(to, e))?;
+        if let Some(t) = tracker.as_deref_mut() {
+            t.bytes_done = t.bytes_done.saturating_add(n as u64);
+            t.emit(false);
+        }
     }
     Ok(())
 }

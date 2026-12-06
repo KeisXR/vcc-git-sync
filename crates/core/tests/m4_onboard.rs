@@ -2024,3 +2024,111 @@ fn copy_with_choices_writes_only_into_the_copy() {
         .contains("/Handoff/\n"));
     assert!(!bare_files(&server.bare("CopyFix")).contains("Handoff"));
 }
+
+#[test]
+fn onboard_and_clone_emit_real_monotonic_progress() {
+    use std::sync::{Arc, Mutex};
+    use vcc_git_sync::onboard::{
+        clone_project_with_progress, copy_for_onboarding_with_progress, onboard_with_progress,
+    };
+    use vcc_git_sync::progress::{ProgressContext, ProgressSink, SyncProgress};
+
+    let tmp = Temp::new();
+    let server = FakeServer::new(&tmp.path().join("server"));
+    let original = tmp.path().join("alcom").join("ProgressSrc");
+    write_project(&original);
+    let dest = tmp.path().join("projects").join("ProgressDest");
+
+    let events = Arc::new(Mutex::new(Vec::<SyncProgress>::new()));
+    let recorded = Arc::clone(&events);
+    let sink: ProgressSink = Arc::new(move |ev| {
+        recorded.lock().unwrap().push(ev);
+    });
+
+    let copy_ctx =
+        ProgressContext::new("onboard", Arc::clone(&sink)).with_project(dest.display().to_string());
+    copy_for_onboarding_with_progress(
+        &original,
+        &dest,
+        std::slice::from_ref(&original),
+        Some(&copy_ctx),
+    )
+    .unwrap();
+    {
+        let copy_events = events.lock().unwrap();
+        assert!(!copy_events.is_empty());
+        assert!(copy_events.iter().all(|e| e.stage == "copy" && !e.done));
+        assert!(copy_events
+            .iter()
+            .all(|e| e.project.as_deref() == Some(dest.to_string_lossy().as_ref())));
+        let last = copy_events.last().unwrap();
+        assert!(last.bytes_total.unwrap_or(0) > 0);
+        assert_eq!(last.bytes_done, last.bytes_total);
+        assert_eq!(last.total, Some(last.current));
+        assert_eq!(last.percent, Some(100));
+    }
+
+    events.lock().unwrap().clear();
+    let onboard_ctx =
+        ProgressContext::new("onboard", Arc::clone(&sink)).with_project(dest.display().to_string());
+    let onboard_report =
+        onboard_with_progress(&request(&dest, "ProgressRepo"), &server, Some(&onboard_ctx))
+            .unwrap();
+    assert_eq!(onboard_report.status, "done", "{onboard_report:?}");
+    {
+        let list = events.lock().unwrap();
+        assert!(list.iter().any(|e| e.stage == "prepare"));
+        assert!(list.iter().any(|e| e.stage == "commit"));
+        assert!(list
+            .iter()
+            .any(|e| e.stage == "push" || e.stage == "lfs_upload"));
+        assert_eq!(list.iter().filter(|e| e.done).count(), 1);
+        let terminal = list.last().unwrap();
+        assert_eq!(terminal.stage, "done");
+        assert!(terminal.done);
+        assert_eq!(terminal.percent, Some(100));
+        assert_eq!(terminal.error, None);
+        assert_eq!(
+            terminal.project.as_deref(),
+            Some(dest.to_string_lossy().as_ref())
+        );
+        let pcts: Vec<u8> = list.iter().filter_map(|e| e.percent).collect();
+        assert!(pcts.windows(2).all(|w| w[0] <= w[1]), "{pcts:?}");
+    }
+
+    events.lock().unwrap().clear();
+    let repo = server.get_repo(OWNER, "ProgressRepo").unwrap().unwrap();
+    let clone_dest = tmp.path().join("pc-b").join("ProgressClone");
+    let clone_ctx = ProgressContext::new("clone", Arc::clone(&sink))
+        .with_project(clone_dest.display().to_string());
+    let make_opts = options_for(tmp.path());
+    let clone_report = clone_project_with_progress(
+        &CloneRequest {
+            repo,
+            dest: clone_dest.clone(),
+        },
+        None,
+        &server,
+        &[dest],
+        &make_opts,
+        Some(&clone_ctx),
+    )
+    .unwrap();
+    assert_eq!(clone_report.status, "done", "{clone_report:?}");
+    {
+        let list = events.lock().unwrap();
+        assert!(list.iter().any(|e| e.stage == "clone"));
+        assert_eq!(list.iter().filter(|e| e.done).count(), 1);
+        let terminal = list.last().unwrap();
+        assert_eq!(terminal.stage, "done");
+        assert!(terminal.done);
+        assert_eq!(terminal.percent, Some(100));
+        assert_eq!(terminal.error, None);
+        assert_eq!(
+            terminal.project.as_deref(),
+            Some(clone_dest.to_string_lossy().as_ref())
+        );
+        let pcts: Vec<u8> = list.iter().filter_map(|e| e.percent).collect();
+        assert!(pcts.windows(2).all(|w| w[0] <= w[1]), "{pcts:?}");
+    }
+}

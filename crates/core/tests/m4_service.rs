@@ -941,3 +941,137 @@ fn a_refused_credential_helper_stops_pairing_before_the_server_is_asked() {
         assert!(!tmp.path.join("plain.txt").exists(), "{name}");
     }
 }
+
+#[test]
+fn foreground_and_background_progress_hooks_report_project_and_terminal_states() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use vcc_git_sync::autosync::{OptionsFactory, SyncHub};
+    use vcc_git_sync::progress::{ProgressSink, SyncProgress};
+
+    let tmp = Temp::new();
+    let server = Arc::new(FakeServer::new(&tmp.path.join("server")));
+    let events = Arc::new(Mutex::new(Vec::<SyncProgress>::new()));
+    let recorded = Arc::clone(&events);
+    let sink: ProgressSink = Arc::new(move |ev| {
+        recorded.lock().unwrap().push(ev);
+    });
+
+    let (pc_a, _opts_a) = pc(&tmp.path, "pc-a", &server);
+    let pc_a = pc_a.with_progress_hook(Arc::clone(&sink));
+    let src = tmp.path.join("real-src");
+    write_project(&src);
+    let vcc_a = tmp.path.join("pc-a").join("vcc");
+    write_db(&vcc_a, &[&src]);
+    let copy_dest = tmp.path.join("pc-a").join("copied");
+
+    let rep = pc_a.onboard_copy(&src, &copy_dest, "SvcProgress").unwrap();
+    assert_eq!(rep.status, "done", "{rep:?}");
+    {
+        let list = events.lock().unwrap();
+        assert!(!list.is_empty());
+        assert!(list
+            .iter()
+            .all(|e| e.operation == "onboard" && !e.background));
+        assert!(list
+            .iter()
+            .all(|e| e.project.as_deref() == Some(copy_dest.to_string_lossy().as_ref())));
+        assert!(list
+            .iter()
+            .any(|e| e.stage == "copy" && e.bytes_total.unwrap_or(0) > 0));
+        assert_eq!(list.iter().filter(|e| e.done).count(), 1);
+        let last = list.last().unwrap();
+        assert_eq!(last.stage, "done");
+        assert_eq!(last.percent, Some(100));
+        assert_eq!(last.error, None);
+        let pcts: Vec<u8> = list.iter().filter_map(|e| e.percent).collect();
+        assert!(pcts.windows(2).all(|w| w[0] <= w[1]), "{pcts:?}");
+    }
+
+    events.lock().unwrap().clear();
+    let (pc_b, _opts_b) = pc(&tmp.path, "pc-b", &server);
+    let pc_b = pc_b.with_progress_hook(Arc::clone(&sink));
+    let clone_dest = tmp.path.join("pc-b").join("projects").join("SvcProgress");
+    let cloned = pc_b.clone_server("SvcProgress", Some(&clone_dest)).unwrap();
+    assert_eq!(cloned.report.status, "done", "{cloned:?}");
+    {
+        let list = events.lock().unwrap();
+        assert!(list.iter().all(|e| e.operation == "clone" && !e.background));
+        assert!(list
+            .iter()
+            .all(|e| e.project.as_deref() == Some(clone_dest.to_string_lossy().as_ref())));
+        assert!(list.iter().any(|e| e.stage == "clone"));
+        assert_eq!(list.iter().filter(|e| e.done).count(), 1);
+        let last = list.last().unwrap();
+        assert_eq!(last.stage, "done");
+        assert_eq!(last.percent, Some(100));
+    }
+
+    events.lock().unwrap().clear();
+    let fail_dest = tmp.path.join("pc-b").join("projects").join("MissingRepo");
+    let err = pc_b
+        .clone_server("MissingRepo", Some(&fail_dest))
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    {
+        let list = events.lock().unwrap();
+        assert_eq!(list.iter().filter(|e| e.done).count(), 1);
+        let last = list.last().unwrap();
+        assert_eq!(last.operation, "clone");
+        assert_eq!(last.stage, "failed");
+        assert!(last.done);
+        assert!(last.error.is_some());
+        assert!(!last.background);
+        assert_eq!(
+            last.project.as_deref(),
+            Some(fail_dest.to_string_lossy().as_ref())
+        );
+    }
+
+    events.lock().unwrap().clear();
+    fs::write(copy_dest.join("Assets").join("extra.txt"), "hello\n").unwrap();
+    fs::write(
+        copy_dest.join("Assets").join("extra.txt.meta"),
+        "guid: extra\n",
+    )
+    .unwrap();
+    let vrc = tmp.path.join("missing-vrc-get").display().to_string();
+    let bare_remote = server.url("SvcProgress");
+    let factory: OptionsFactory = Arc::new(move |path: &Path| {
+        let id = vcc_git_sync::identity::identity_for(path, None, Some("pc-a".to_string()))?;
+        Ok(EngineOptions::new(bare_remote.clone(), id.owner, id.host)
+            .disk_margin_bytes(0)
+            .vrc_get(vrc.clone()))
+    });
+    let mut hub = SyncHub::new(AutoSettings::default(), factory, Arc::new(|_| {}))
+        .with_progress_hook(Arc::clone(&sink));
+    let t0 = Instant::now();
+    hub.enable(std::slice::from_ref(&copy_dest), t0);
+    hub.run_once(t0);
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "debounce waiting tick must not emit progress"
+    );
+    let t1 = t0 + AutoSettings::default().debounce() + Duration::from_secs(1);
+    hub.run_once(t1);
+    {
+        let list = events.lock().unwrap();
+        assert!(!list.is_empty());
+        assert!(list.iter().all(|e| e.operation == "sync" && e.background));
+        assert!(list
+            .iter()
+            .all(|e| e.project.as_deref() == Some(copy_dest.to_string_lossy().as_ref())));
+        assert_eq!(list.iter().filter(|e| e.done).count(), 1);
+        let last = list.last().unwrap();
+        assert_eq!(last.stage, "done", "{last:?}");
+        assert_eq!(last.percent, Some(100));
+        assert_eq!(last.error, None);
+    }
+
+    events.lock().unwrap().clear();
+    hub.run_once(t1 + Duration::from_secs(1));
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "idle autosync tick must not emit progress"
+    );
+}

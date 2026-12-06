@@ -44,18 +44,15 @@ use crate::forgejo::{
     repo_name_ok, same_remote, suggest_repo_name, CreateOutcome, Protection, RootUrlCheck,
     RootUrlStatus, ServerApi, ServerRepo, PROJECT_FILE,
 };
-use crate::git_ops::{
-    clone_repository_with_token, init_repository, install_lfs_local, InitialPushReport, Repo,
-    UnityProbe,
-};
+use crate::git_ops::{init_repository, install_lfs_local, InitialPushReport, Repo, UnityProbe};
 use crate::identity::{default_host, identity_for};
 use crate::integrity::{self, IntegrityReport};
 use crate::packages::{classify_packages, package_warnings};
 use crate::pathsafe::paths_overlap;
 use crate::redact::redact;
 use crate::sandbox::{
-    mark_clone, real_project_record, real_project_record_path, sandbox_copy, sandbox_mark_path,
-    sync_target, write_real_project_record, SandboxCopy, SyncTarget,
+    mark_clone, real_project_record, real_project_record_path, sandbox_mark_path, sync_target,
+    write_real_project_record, SandboxCopy, SyncTarget,
 };
 use crate::templates::{
     add_onboard_ignore, add_onboard_lfs, append_gitattributes_template, append_gitignore_template,
@@ -1784,119 +1781,145 @@ impl OnboardReport {
 /// something, a failure returns `partial` with the record kept for a retry;
 /// nothing is undone.
 pub fn onboard(request: &OnboardRequest, api: &dyn ServerApi) -> Result<OnboardReport> {
-    let project = request.path.as_path();
-    let target = sync_target(project)?;
-    if target.is_none() && !request.in_place {
-        return Err(Error::safety(format!(
-            "refusing to import {}: it is not a marked sandbox copy and sync was not started here. Use the explicit in-place start (「この場所で同期を始める」) or copy it first",
-            project.display()
-        )));
-    }
-    let real = target.is_none() || matches!(target, Some(SyncTarget::RealProject(_)));
-    let choices = request.choices.normalized()?;
-    let plan = prepare_with_choices(
-        project,
-        Some(&request.repo_name),
-        api,
-        request.unity.as_ref(),
-        request.in_place,
-        &choices,
-    )?;
-    if let Some(repo) = plan.name_taken.clone() {
-        let mut report = OnboardReport::new(
-            "name-taken",
-            project,
-            format!(
-                "サーバーに同じ名前のリポジトリ「{}」があります。どちらも変更していません。別の名前で登録するか、サーバー側を別のフォルダに clone するか、やめるかを選んでください。",
-                repo.name
-            ),
-        );
-        report.repo = Some(repo);
-        report.plan = Some(plan);
-        return Ok(report);
-    }
-    if !plan.can_run {
-        let mut reasons = plan.stop_reasons.clone();
-        if plan.integrity.blocking {
-            reasons.push(format!(
-                "取り込み前の検査で止めました。{}",
-                plan.integrity.blocking_message()
-            ));
+    onboard_with_progress(request, api, None)
+}
+
+/// [`onboard`] with optional real-time progress reporting.
+pub fn onboard_with_progress(
+    request: &OnboardRequest,
+    api: &dyn ServerApi,
+    progress: Option<&crate::progress::ProgressContext>,
+) -> Result<OnboardReport> {
+    let mut guard = crate::progress::OperationGuard::start(progress, "取り込みを準備中");
+    let run = (|| -> Result<OnboardReport> {
+        let project = request.path.as_path();
+        let target = sync_target(project)?;
+        if target.is_none() && !request.in_place {
+            return Err(Error::safety(format!(
+                "refusing to import {}: it is not a marked sandbox copy and sync was not started here. Use the explicit in-place start (「この場所で同期を始める」) or copy it first",
+                project.display()
+            )));
         }
-        let mut report = OnboardReport::new("blocked", project, reasons.join(" "));
-        report.plan = Some(plan);
-        return Ok(report);
-    }
-    let mut journal = read_journal(project)
-        .filter(Journal::pending)
-        .unwrap_or_else(|| Journal {
-            state: STATE_STARTED.to_string(),
-            started_at: now_rfc3339(),
-            ..Journal::default()
-        });
-    journal.repo_name = plan.repo_name.clone();
-    journal.owner = plan.owner.clone();
-    journal.in_place = journal.in_place || real;
-    let mut report = OnboardReport::new("partial", project, "");
-    report.plan = Some(plan.clone());
-    let result = run_steps(
-        request,
-        &choices,
-        api,
-        &plan,
-        real,
-        &mut journal,
-        &mut report,
-    );
-    match result {
-        Ok(()) => {
-            journal.state = STATE_DONE.to_string();
-            journal.last_error = None;
-            journal.lock_held = false;
-            write_journal(project, &mut journal)?;
-            report.status = "done".to_string();
-            report.message = if real {
-                "この場所で同期を始めました。サーバーに登録し、初回送信も完了しました。足したのは .git・.gitignore・.gitattributes・.vcc-git-sync/project.json だけで、ほかのファイルは変えていません。".to_string()
-            } else {
-                "取り込みが終わりました。サーバーに登録し、初回送信も完了しました。".to_string()
-            };
-            if let Some(msg) = api.root_url_check().mismatch_message() {
-                report.warnings.push(msg);
+        let real = target.is_none() || matches!(target, Some(SyncTarget::RealProject(_)));
+        let choices = request.choices.normalized()?;
+        let plan = prepare_with_choices(
+            project,
+            Some(&request.repo_name),
+            api,
+            request.unity.as_ref(),
+            request.in_place,
+            &choices,
+        )?;
+        if let Some(repo) = plan.name_taken.clone() {
+            let mut report = OnboardReport::new(
+                "name-taken",
+                project,
+                format!(
+                    "サーバーに同じ名前のリポジトリ「{}」があります。どちらも変更していません。別の名前で登録するか、サーバー側を別のフォルダに clone するか、やめるかを選んでください。",
+                    repo.name
+                ),
+            );
+            report.repo = Some(repo);
+            report.plan = Some(plan);
+            return Ok(report);
+        }
+        if !plan.can_run {
+            let mut reasons = plan.stop_reasons.clone();
+            if plan.integrity.blocking {
+                reasons.push(format!(
+                    "取り込み前の検査で止めました。{}",
+                    plan.integrity.blocking_message()
+                ));
             }
+            let mut report = OnboardReport::new("blocked", project, reasons.join(" "));
+            report.plan = Some(plan);
+            return Ok(report);
+        }
+        let mut journal = read_journal(project)
+            .filter(Journal::pending)
+            .unwrap_or_else(|| Journal {
+                state: STATE_STARTED.to_string(),
+                started_at: now_rfc3339(),
+                ..Journal::default()
+            });
+        journal.repo_name = plan.repo_name.clone();
+        journal.owner = plan.owner.clone();
+        journal.in_place = journal.in_place || real;
+        let mut report = OnboardReport::new("partial", project, "");
+        report.plan = Some(plan.clone());
+        let result = run_steps(
+            request,
+            &choices,
+            api,
+            &plan,
+            real,
+            &mut journal,
+            &mut report,
+            progress,
+        );
+        match result {
+            Ok(()) => {
+                journal.state = STATE_DONE.to_string();
+                journal.last_error = None;
+                journal.lock_held = false;
+                write_journal(project, &mut journal)?;
+                report.status = "done".to_string();
+                report.message = if real {
+                    "この場所で同期を始めました。サーバーに登録し、初回送信も完了しました。足したのは .git・.gitignore・.gitattributes・.vcc-git-sync/project.json だけで、ほかのファイルは変えていません。".to_string()
+                } else {
+                    "取り込みが終わりました。サーバーに登録し、初回送信も完了しました。".to_string()
+                };
+                if let Some(msg) = api.root_url_check().mismatch_message() {
+                    report.warnings.push(msg);
+                }
+            }
+            Err(err) => {
+                let text = err.to_string();
+                journal.last_error = Some(text.clone());
+                if project.join(".git").is_dir() {
+                    let _ = write_journal(project, &mut journal);
+                }
+                journal
+                    .created
+                    .retain(|item| fs::symlink_metadata(project.join(item)).is_ok());
+                // A written record makes the row "取り込み途中", so say the same.
+                let recorded = journal_path(project).is_file();
+                report.status =
+                    if !recorded && journal.created.is_empty() && journal.remote.is_none() {
+                        "blocked".to_string()
+                    } else {
+                        "partial".to_string()
+                    };
+                report.message = if report.status == "partial" {
+                    format!(
+                        "取り込みが途中で止まりました: {text}。作ったものは消していません。もう一度スイッチをオンにすると、終わった手順を飛ばして続きから再開します。"
+                    )
+                } else {
+                    format!("取り込みを始められませんでした: {text}")
+                };
+            }
+        }
+        report.leftovers = if report.status == "done" {
+            Vec::new()
+        } else {
+            journal.leftovers()
+        };
+        report.remote = journal.remote.clone();
+        report.project_id = journal.project_id.clone();
+        Ok(report)
+    })();
+    match &run {
+        Ok(report) if report.status == "done" => {
+            guard.finish_ok("取り込みが完了しました");
+        }
+        Ok(report) => {
+            guard.finish_err("取り込みを完了できませんでした", report.message.clone());
         }
         Err(err) => {
-            let text = err.to_string();
-            journal.last_error = Some(text.clone());
-            if project.join(".git").is_dir() {
-                let _ = write_journal(project, &mut journal);
-            }
-            journal
-                .created
-                .retain(|item| fs::symlink_metadata(project.join(item)).is_ok());
-            // A written record makes the row "取り込み途中", so say the same.
-            let recorded = journal_path(project).is_file();
-            report.status = if !recorded && journal.created.is_empty() && journal.remote.is_none() {
-                "blocked".to_string()
-            } else {
-                "partial".to_string()
-            };
-            report.message = if report.status == "partial" {
-                format!(
-                    "取り込みが途中で止まりました: {text}。作ったものは消していません。もう一度スイッチをオンにすると、終わった手順を飛ばして続きから再開します。"
-                )
-            } else {
-                format!("取り込みを始められませんでした: {text}")
-            };
+            guard.finish_err("取り込みに失敗しました", err.to_string());
         }
     }
-    report.leftovers = if report.status == "done" {
-        Vec::new()
-    } else {
-        journal.leftovers()
-    };
-    report.remote = journal.remote.clone();
-    report.project_id = journal.project_id.clone();
-    Ok(report)
+    run
 }
 
 fn fail(request: &OnboardRequest, point: FailPoint) -> Result<()> {
@@ -1907,6 +1930,7 @@ fn fail(request: &OnboardRequest, point: FailPoint) -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_steps(
     request: &OnboardRequest,
     choices: &OnboardChoices,
@@ -1915,9 +1939,13 @@ fn run_steps(
     real: bool,
     journal: &mut Journal,
     report: &mut OnboardReport,
+    progress: Option<&crate::progress::ProgressContext>,
 ) -> Result<()> {
     let project = request.path.as_path();
     let host = request.host.clone().unwrap_or_else(default_host);
+    if let Some(ctx) = progress {
+        ctx.emit_stage("prepare", "初期設定を準備中", 0, None, None, None, Some(5));
+    }
 
     let unity_open = |step: &str| -> Result<()> {
         if busy(project, request.unity.as_ref()) {
@@ -2060,17 +2088,23 @@ fn run_steps(
     if apply_choices(project, choices)? {
         report.steps.push("choices".to_string());
     }
+    if let Some(ctx) = progress {
+        ctx.emit_stage("prepare", "送信の準備中", 0, None, None, None, Some(10));
+    }
     let integrity = integrity::inspect_project(&git, integrity::default_large_file_bytes())?;
     if integrity.blocking {
         return Err(Error::Integrity(integrity.blocking_message()));
     }
+    let commit_git = git
+        .clone()
+        .with_progress(progress.map(|ctx| ctx.step(10, 25)));
     let message = format!("import: {host} (vcc-git-sync)");
     let commit = if real {
         // The start must not change the content of the user's files, not
         // even the newline style of a manifest JSON.
-        git.commit_all_keep_worktree(&message)?
+        commit_git.commit_all_keep_worktree(&message)?
     } else {
-        git.commit_all(&message)?
+        commit_git.commit_all(&message)?
     };
     report.steps.push(if commit.created {
         "commit".to_string()
@@ -2089,7 +2123,10 @@ fn run_steps(
     let id = identity_for(project, None, Some(host.clone()))?;
     journal.lock_held = true;
     write_journal(project, journal)?;
-    let pushed = match git.initial_push(&repo.clone_url, &id) {
+    let push_git = git
+        .clone()
+        .with_progress(progress.map(|ctx| ctx.step(25, 100)));
+    let pushed = match push_git.initial_push(&repo.clone_url, &id) {
         Ok(pushed) => pushed,
         Err(Error::RemoteHistory { remote_oid }) => {
             release_if_ours(&git, &repo.clone_url, &id);
@@ -2239,11 +2276,21 @@ pub fn abandon(project: &Path) -> Result<OnboardReport> {
 /// Copy a real ALCOM project into `dest` for onboarding (the original is only
 /// read). The copy is a marked sandbox; Library/Temp/Logs/obj stay behind.
 pub fn copy_for_onboarding(source: &Path, dest: &Path, others: &[PathBuf]) -> Result<SandboxCopy> {
+    copy_for_onboarding_with_progress(source, dest, others, None)
+}
+
+/// [`copy_for_onboarding`] with optional real-time copy progress updates.
+pub fn copy_for_onboarding_with_progress(
+    source: &Path,
+    dest: &Path,
+    others: &[PathBuf],
+    progress: Option<&crate::progress::ProgressContext>,
+) -> Result<SandboxCopy> {
     check_new_folder(dest, others)?;
     if paths_overlap(source, dest)? {
         return Err(Error::safety("コピー先が元のプロジェクトと重なっています"));
     }
-    sandbox_copy(source, Some(dest))
+    crate::sandbox::sandbox_copy_with_progress(source, Some(dest), progress)
 }
 
 /// A new project folder must be absolute, absent or empty, and not inside or
@@ -2353,97 +2400,128 @@ pub fn clone_project_with(
     others: &[PathBuf],
     make_options: &dyn Fn(&Path, &str) -> Result<EngineOptions>,
 ) -> Result<CloneReport> {
-    let dest = request.dest.as_path();
-    if let Some(token) = token {
-        if site_key(&token.server).is_none()
-            || site_key(&token.server) != site_key(&request.repo.clone_url)
-        {
-            return Err(Error::safety(format!(
-                "サーバーが返した clone の URL（{}）が、設定したサーバー（{}）と scheme・ホスト・ポートのどれかで違うので、トークンを渡さずに止めました。サーバーの FORGEJO_ROOT_URL（ROOT_URL）が、アプリに入れた URL と同じか確かめてください",
-                request.repo.clone_url, token.server
-            )));
-        }
-    }
-    if request.repo.default_branch != "main" {
-        return Err(Error::message(format!(
-            "このリポジトリの既定ブランチは main ではありません（{}）。同期は main だけを扱うので clone しません",
-            request.repo.default_branch
-        )));
-    }
-    check_new_folder(dest, others)?;
-    let marker = api
-        .project_file(&request.repo)?
-        .and_then(|bytes| parse_marker(&bytes))
-        .ok_or_else(|| {
-            Error::message(
-                "このリポジトリには .vcc-git-sync/project.json が無いので、同期用として clone しません",
-            )
-        })?;
-    let url = request.repo.clone_url.clone();
-    let cloned = clone_repository_with_token(
-        &url,
-        dest,
-        token.map(|token| (token.token.as_str(), token.plain_http.as_slice())),
-    )?;
-    // A repository made before protection was automatic, or whose import
-    // could not add it, gets it now (DESIGN §6.6).
-    let mut warnings = Vec::new();
-    let protection = match api.main_protected(&request.repo) {
-        Ok(true) => "protected".to_string(),
-        Ok(false) => {
-            let mut steps = Vec::new();
-            protect_main(api, &request.repo, &mut steps, &mut warnings);
-            if warnings.is_empty() {
-                "protect".to_string()
-            } else {
-                "unknown".to_string()
+    clone_project_with_progress(request, token, api, others, make_options, None)
+}
+
+/// [`clone_project_with`] with optional real-time progress reporting.
+pub fn clone_project_with_progress(
+    request: &CloneRequest,
+    token: Option<&CloneToken>,
+    api: &dyn ServerApi,
+    others: &[PathBuf],
+    make_options: &dyn Fn(&Path, &str) -> Result<EngineOptions>,
+    progress: Option<&crate::progress::ProgressContext>,
+) -> Result<CloneReport> {
+    let mut guard = crate::progress::OperationGuard::start(progress, "クローンを準備中");
+    let run = (|| -> Result<CloneReport> {
+        let dest = request.dest.as_path();
+        if let Some(token) = token {
+            if site_key(&token.server).is_none()
+                || site_key(&token.server) != site_key(&request.repo.clone_url)
+            {
+                return Err(Error::safety(format!(
+                    "サーバーが返した clone の URL（{}）が、設定したサーバー（{}）と scheme・ホスト・ポートのどれかで違うので、トークンを渡さずに止めました。サーバーの FORGEJO_ROOT_URL（ROOT_URL）が、アプリに入れた URL と同じか確かめてください",
+                    request.repo.clone_url, token.server
+                )));
             }
         }
-        Err(err) => {
-            warnings.push(format!(
-                "main の保護を確かめられませんでした（{err}）。サーバーの画面（リポジトリの 設定 → ブランチ）で、main への強制 push が禁じられているか確かめてください。"
-            ));
-            "unknown".to_string()
+        if request.repo.default_branch != "main" {
+            return Err(Error::message(format!(
+                "このリポジトリの既定ブランチは main ではありません（{}）。同期は main だけを扱うので clone しません",
+                request.repo.default_branch
+            )));
         }
-    };
-    let local = read_marker(dest);
-    if local.as_ref().map(|m| m.project_id.as_str()) != Some(marker.project_id.as_str()) {
-        return Err(Error::message(
-            "clone した中身の project.json がサーバーの一覧と一致しません。同期は始めません（フォルダは残しています）",
-        ));
+        check_new_folder(dest, others)?;
+        let marker = api
+            .project_file(&request.repo)?
+            .and_then(|bytes| parse_marker(&bytes))
+            .ok_or_else(|| {
+                Error::message(
+                    "このリポジトリには .vcc-git-sync/project.json が無いので、同期用として clone しません",
+                )
+            })?;
+        let url = request.repo.clone_url.clone();
+        let cloned = crate::git_ops::clone_repository_with_progress(
+            &url,
+            dest,
+            token.map(|token| (token.token.as_str(), token.plain_http.as_slice())),
+            progress.map(|ctx| ctx.step(5, 55)),
+        )?;
+        // A repository made before protection was automatic, or whose import
+        // could not add it, gets it now (DESIGN §6.6).
+        let mut warnings = Vec::new();
+        let protection = match api.main_protected(&request.repo) {
+            Ok(true) => "protected".to_string(),
+            Ok(false) => {
+                let mut steps = Vec::new();
+                protect_main(api, &request.repo, &mut steps, &mut warnings);
+                if warnings.is_empty() {
+                    "protect".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "main の保護を確かめられませんでした（{err}）。サーバーの画面（リポジトリの 設定 → ブランチ）で、main への強制 push が禁じられているか確かめてください。"
+                ));
+                "unknown".to_string()
+            }
+        };
+        let local = read_marker(dest);
+        if local.as_ref().map(|m| m.project_id.as_str()) != Some(marker.project_id.as_str()) {
+            return Err(Error::message(
+                "clone した中身の project.json がサーバーの一覧と一致しません。同期は始めません（フォルダは残しています）",
+            ));
+        }
+        mark_clone(dest, &url)?;
+        let options = make_options(dest, &url)?.progress(progress.map(|ctx| ctx.step(55, 98)));
+        // The clone's repository keeps a CLI token for the restore's fetch.
+        let (restore, restore_error) = match Engine::open_repo(cloned, options.engine_lock(true))
+            .and_then(|engine| engine.pull())
+        {
+            Ok(report) => (Some(report), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        let synced = restore.as_ref().is_some_and(|report| report.synced);
+        let alcom_hint = format!(
+            "ALCOM を開いて「既存のプロジェクトを追加」でこのフォルダを選んでください（このPCで1回だけ）: {}",
+            dest.display()
+        );
+        let message = if synced {
+            "clone して、LFS と VPM の復元まで終わりました。".to_string()
+        } else {
+            "clone しましたが、LFS または VPM の復元が終わっていません。同期を続けると再試行します（「同期完了」はまだ出しません）。"
+                .to_string()
+        };
+        Ok(CloneReport {
+            status: if synced { "done" } else { "restore-incomplete" }.to_string(),
+            message,
+            path: dest.display().to_string(),
+            remote: url,
+            project_id: marker.project_id,
+            restore,
+            restore_error,
+            alcom_hint,
+            protection,
+            warnings,
+        })
+    })();
+    match &run {
+        Ok(report) if report.status == "done" => {
+            guard.finish_ok("クローンが完了しました");
+        }
+        Ok(report) => {
+            guard.finish_err(
+                "クローンを完了できませんでした",
+                report.restore_error.as_deref().unwrap_or(&report.message),
+            );
+        }
+        Err(err) => {
+            guard.finish_err("クローンに失敗しました", err.to_string());
+        }
     }
-    mark_clone(dest, &url)?;
-    let options = make_options(dest, &url)?;
-    // The clone's repository keeps a CLI token for the restore's fetch.
-    let (restore, restore_error) = match Engine::open_repo(cloned, options.engine_lock(true))
-        .and_then(|engine| engine.pull())
-    {
-        Ok(report) => (Some(report), None),
-        Err(err) => (None, Some(err.to_string())),
-    };
-    let synced = restore.as_ref().is_some_and(|report| report.synced);
-    let alcom_hint = format!(
-        "ALCOM を開いて「既存のプロジェクトを追加」でこのフォルダを選んでください（このPCで1回だけ）: {}",
-        dest.display()
-    );
-    let message = if synced {
-        "clone して、LFS と VPM の復元まで終わりました。".to_string()
-    } else {
-        "clone しましたが、LFS または VPM の復元が終わっていません。同期を続けると再試行します（「同期完了」はまだ出しません）。"
-            .to_string()
-    };
-    Ok(CloneReport {
-        status: if synced { "done" } else { "restore-incomplete" }.to_string(),
-        message,
-        path: dest.display().to_string(),
-        remote: url,
-        project_id: marker.project_id,
-        restore,
-        restore_error,
-        alcom_hint,
-        protection,
-        warnings,
-    })
+    run
 }
 
 /// What this PC already has, for matching list ②.
