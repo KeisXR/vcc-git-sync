@@ -64,6 +64,25 @@ fn check_username(username: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long a `git credential` call may take. The helpers answer at once
+/// without prompts (`GCM_INTERACTIVE=never`); one that waits for something
+/// is stopped instead of holding the caller forever.
+const CREDENTIAL_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn wait_credential(child: std::process::Child) -> Result<std::process::Output> {
+    let deadline = std::time::Instant::now() + CREDENTIAL_TIME_LIMIT;
+    crate::process::wait_with_stop(child, std::time::Duration::from_millis(50), &mut || {
+        std::time::Instant::now() >= deadline
+    })
+    .map_err(|err| Error::message(format!("git credential: {err}")))?
+    .ok_or_else(|| {
+        Error::message(format!(
+            "git credential が {} 秒たっても終わらないので止めました。資格情報ストアを確かめてください",
+            CREDENTIAL_TIME_LIMIT.as_secs()
+        ))
+    })
+}
+
 impl CredentialStore {
     fn git(&self) -> Command {
         let mut cmd = crate::process::command("git");
@@ -125,9 +144,7 @@ impl CredentialStore {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(input.as_bytes());
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|err| Error::message(format!("git credential: {err}")))?;
+        let output = wait_credential(child)?;
         let stderr = redact_with_secrets(&String::from_utf8_lossy(&output.stderr), &[secret]);
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         Ok((
@@ -248,9 +265,7 @@ username={username}
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(input.as_bytes());
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|err| Error::message(format!("git credential: {err}")))?;
+        let output = wait_credential(child)?;
         let mut stdout = output.stdout;
         let mut username = String::new();
         let mut password = String::new();

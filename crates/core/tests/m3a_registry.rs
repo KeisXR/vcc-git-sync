@@ -854,6 +854,15 @@ fn a_real_folder_turns_on_only_with_its_own_in_place_record() {
         "no record, no switch"
     );
     vcc_git_sync::sandbox::write_real_project_record(&project, "pc-a").unwrap();
+    // The record alone (a folder received with it) does not count: this
+    // PC's own config must say that sync was started here.
+    let received = row(&list_registry(&opts).unwrap(), &project).clone();
+    assert!(
+        !received.real_project && !received.switch_enabled,
+        "{received:?}"
+    );
+    assert!(set_enabled(&opts, &project, true).is_err());
+    vcc_git_sync::registry::record_started_here(&opts, &project).unwrap();
     let listed = list_registry(&opts).unwrap();
     let started = row(&listed, &project);
     assert!(started.real_project && !started.sandbox, "{started:?}");

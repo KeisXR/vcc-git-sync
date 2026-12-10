@@ -1475,6 +1475,10 @@ fn a_stopped_in_place_start_is_listed_and_continues_from_the_record() {
         "{listed:?}"
     );
 
+    // What the service and the CLI do before an in-place start: this PC's
+    // own note that sync starts here (the record inside the folder alone
+    // does not count).
+    vcc_git_sync::registry::record_started_here(&opts, &project).unwrap();
     let mut stop = in_place(&project, "Halfway");
     stop.fail_at = Some(FailPoint::AfterCreate);
     let report = onboard(&stop, &server).unwrap();

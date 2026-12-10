@@ -120,17 +120,22 @@ impl Default for AutoSettings {
     }
 }
 
+/// The longest wait any of the timing settings may ask for (one week).
+/// `settings.json` can be edited by hand or come from the host unchecked; a
+/// huge value would overflow `Instant + Duration`, which panics.
+pub const MAX_TIMING_SECONDS: u64 = 7 * 24 * 60 * 60;
+
 impl AutoSettings {
     pub fn debounce(&self) -> Duration {
-        Duration::from_secs(self.debounce_seconds.max(1))
+        Duration::from_secs(self.debounce_seconds.clamp(1, MAX_TIMING_SECONDS))
     }
 
     pub fn pull_interval(&self) -> Duration {
-        Duration::from_secs(self.pull_interval_seconds.max(1))
+        Duration::from_secs(self.pull_interval_seconds.clamp(1, MAX_TIMING_SECONDS))
     }
 
     pub fn retry(&self) -> Duration {
-        Duration::from_secs(self.retry_seconds.max(1))
+        Duration::from_secs(self.retry_seconds.clamp(1, MAX_TIMING_SECONDS))
     }
 
     /// `settings.json` next to `config.toml`. A missing or unreadable file gives the defaults.

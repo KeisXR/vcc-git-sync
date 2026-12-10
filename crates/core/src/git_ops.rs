@@ -304,9 +304,10 @@ pub fn init_repository(path: &Path) -> Result<Repo> {
         ));
     }
     fs::create_dir_all(path).map_err(|e| Error::io(path, e))?;
-    let init = crate::process::command("git")
+    let mut init = crate::process::command("git");
+    harden_git(&mut init, true);
+    let init = init
         .current_dir(path)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .args(["init", "-b", "main"])
         .stdin(Stdio::null())
         .output()
@@ -397,15 +398,11 @@ pub fn clone_repository_with_progress(
     let mut last = None;
     for _ in 0..2 {
         let mut cmd = crate::process::command("git");
+        harden_git(&mut cmd, true);
         cmd.current_dir(parent)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "Never")
             .env("GIT_LFS_SKIP_SMUDGE", "1")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove(TOKEN_ENV)
+            .env_remove(TOKEN_HOSTS_ENV)
             .stdin(Stdio::null());
         for cfg in [
             "core.autocrlf=false",
@@ -445,6 +442,14 @@ pub fn clone_repository_with_progress(
             cmd.arg("--progress");
         }
         cmd.args(["--", url, dest_arg]);
+        // The same wide bound as other transfers (see `command_time_limit`).
+        let deadline = std::time::Instant::now() + CLONE_TIME_LIMIT;
+        let clone_timeout = || {
+            Error::message(format!(
+                "git clone が {} 分たっても終わらないので止めました。サーバーが応答していない可能性があります（途中のフォルダは残しています）",
+                CLONE_TIME_LIMIT.as_secs() / 60
+            ))
+        };
         let output = if let Some(ctx) = &progress {
             ctx.emit_stage("clone", "リポジトリを取得中", 0, None, None, None, Some(0));
             let mut on_stderr = |seg: &str| {
@@ -464,7 +469,7 @@ pub fn clone_repository_with_progress(
             crate::process::output_with_progress(
                 &mut cmd,
                 std::time::Duration::from_millis(80),
-                &mut || false,
+                &mut || std::time::Instant::now() >= deadline,
                 crate::process::ProgressStream {
                     lfs_progress_path: None,
                     on_stderr_segment: Some(&mut on_stderr),
@@ -472,9 +477,13 @@ pub fn clone_repository_with_progress(
                 },
             )
             .map_err(|e| Error::io(parent, e))?
-            .ok_or_else(|| Error::message("clone aborted"))?
+            .ok_or_else(clone_timeout)?
         } else {
-            cmd.output().map_err(|e| Error::io(parent, e))?
+            crate::process::output_with_stop(&mut cmd, ABORT_POLL, &mut || {
+                std::time::Instant::now() >= deadline
+            })
+            .map_err(|e| Error::io(parent, e))?
+            .ok_or_else(clone_timeout)?
         };
         if output.status.success() {
             last = None;
@@ -514,9 +523,13 @@ pub fn clone_repository_with_progress(
 }
 
 pub(crate) fn install_lfs_local(path: &Path) -> Result<()> {
-    let output = crate::process::command("git")
+    let mut cmd = crate::process::command("git");
+    // No `core.hooksPath` override: git-lfs writes its hooks wherever that
+    // points. They never run (every other call sets it), and `--local`
+    // is needed only for the `filter.lfs.*` settings.
+    harden_git(&mut cmd, false);
+    let output = cmd
         .current_dir(path)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .args(["lfs", "install", "--local"])
         .stdin(Stdio::null())
         .output()
@@ -539,9 +552,10 @@ pub(crate) fn install_lfs_local(path: &Path) -> Result<()> {
 }
 
 fn local_config(path: &Path, key: &str, value: &str) -> Result<()> {
-    let output = crate::process::command("git")
+    let mut cmd = crate::process::command("git");
+    harden_git(&mut cmd, true);
+    let output = cmd
         .current_dir(path)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .args(["config", key, value])
         .stdin(Stdio::null())
         .output()
@@ -559,6 +573,10 @@ fn local_config(path: &Path, key: &str, value: &str) -> Result<()> {
 /// How often a running fetch asks whether Unity has opened. The probe caches
 /// its listing for `WATCH_TTL`, so this does not start a listing each time.
 const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Upper bound for `git clone` (a first download of every LFS pointer and
+/// the history can be large).
+const CLONE_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 impl Repo {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
@@ -1221,6 +1239,7 @@ impl Repo {
                 head,
             });
         }
+        self.refuse_incoming_special_entries()?;
         self.run_ok(&["merge", "--ff-only", "origin/main"])?;
         Ok(FastForwardReport {
             updated: true,
@@ -1939,13 +1958,25 @@ impl Repo {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with('[') {
+                // `[core] key = value` on the header line: leave it to git.
+                if !line.ends_with(']') {
+                    return None;
+                }
                 let inner = line[1..line.len() - 1].trim();
-                let lower = inner.to_ascii_lowercase();
-                if lower == "include"
-                    || lower.starts_with("include ")
-                    || lower.starts_with("includeif ")
-                    || lower.starts_with("url ")
+                let name = inner
+                    .split(|c: char| c.is_whitespace() || c == '"')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                // Includes and URL rewrites change the effective URL; any
+                // other spelling of an origin section (`[Remote "origin"]`,
+                // `[remote.origin]`, extra spaces) is left to git as well.
+                if matches!(name.as_str(), "include" | "includeif" | "url")
+                    || name.starts_with("remote.")
+                    || (name == "remote"
+                        && inner != "remote \"origin\""
+                        && inner.to_ascii_lowercase().contains("origin"))
                 {
                     return None;
                 }
@@ -1964,6 +1995,10 @@ impl Repo {
                 continue;
             }
             if let Some((key, value)) = line.split_once('=') {
+                // A separate push URL: checked by `ensure_origin` with git.
+                if key.trim().eq_ignore_ascii_case("pushurl") {
+                    return None;
+                }
                 if key.trim().eq_ignore_ascii_case("url") {
                     if url.is_some() {
                         return None;
@@ -1997,6 +2032,17 @@ impl Repo {
         if current.status == 0 {
             let got = current.stdout.trim();
             if remotes_match(got, remote_url) {
+                // `get-url` applies `insteadOf`; the push URL can still differ
+                // (`remote.origin.pushurl`, `pushInsteadOf`). Pushes of `main`
+                // and LFS must go to the same server as fetches.
+                let push = self.run_ok(&["remote", "get-url", "--push", "origin"])?;
+                let push = push.stdout.trim();
+                if !remotes_match(push, remote_url) {
+                    return Err(Error::safety(format!(
+                        "origin の送信先（{}）が同期先（{remote_url}）と違うので止めました。.git/config の pushurl や insteadOf を確かめてください",
+                        redact(push)
+                    )));
+                }
                 return Ok(());
             }
             if got.contains('@') {
@@ -2385,7 +2431,59 @@ impl Repo {
         self.execute_raw(args, None, env, abort)
     }
 
+    /// Refuse to bring the server's `main` into the worktree when it adds or
+    /// changes a symlink (mode 120000) or a submodule (160000): a pull would
+    /// put the link into the project (Unity follows linked folders). Nothing
+    /// is merged or deleted; the same rule as restore and auto-merge.
+    /// `core.symlinks=false` would check a link out as a plain file anyway;
+    /// this keeps such a tree out entirely.
+    pub(crate) fn refuse_incoming_special_entries(&self) -> Result<()> {
+        let mut special = Vec::new();
+        if self.try_rev_parse("HEAD")?.is_some() {
+            let out = self.run_ok(&[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "HEAD",
+                "refs/remotes/origin/main",
+            ])?;
+            let mut fields = out.stdout.split('\0');
+            while let Some(meta) = fields.next() {
+                let meta = meta.trim_start_matches('\n');
+                if meta.is_empty() {
+                    continue;
+                }
+                let path = fields.next().unwrap_or("");
+                let new_mode = meta
+                    .strip_prefix(':')
+                    .and_then(|rest| rest.split(' ').nth(1))
+                    .unwrap_or("");
+                if new_mode == "120000" || new_mode == "160000" {
+                    special.push(path.to_string());
+                }
+            }
+        } else {
+            for (path, entry) in self.tree_entries("refs/remotes/origin/main")? {
+                if !entry.is_regular_file() {
+                    special.push(path);
+                }
+            }
+        }
+        if special.is_empty() {
+            return Ok(());
+        }
+        special.sort();
+        let shown: Vec<&str> = special.iter().take(10).map(String::as_str).collect();
+        Err(Error::safety(format!(
+            "サーバーの main に通常のファイルではないもの（シンボリックリンクかサブモジュール）が入っているので、取り込みません。このPCのファイルは変えていません: {}{}",
+            shown.join(", "),
+            if special.len() > shown.len() { " ほか" } else { "" }
+        )))
+    }
+
     pub(crate) fn merge_ff_skip_smudge(&self) -> Result<()> {
+        self.refuse_incoming_special_entries()?;
         self.run_with_env(
             &["merge", "--ff-only", "origin/main"],
             &[("GIT_LFS_SKIP_SMUDGE", "1")],
@@ -2613,6 +2711,9 @@ impl Repo {
     }
 
     pub(crate) fn reset_keep(&self, rev: &str) -> Result<()> {
+        if rev == "origin/main" {
+            self.refuse_incoming_special_entries()?;
+        }
         self.run_ok(&["reset", "--keep", rev])?;
         Ok(())
     }
@@ -2653,25 +2754,31 @@ impl Repo {
     }
 
     /// `git` with this repository's environment and `-c` settings, before
-    /// the subcommand. A CLI token goes into the environment only.
+    /// the subcommand, for a command that may talk to the server. A CLI
+    /// token goes into the environment only.
+    #[cfg(test)]
     fn git_command(&self) -> std::process::Command {
+        self.git_command_with(true)
+    }
+
+    /// `git` for `args`: the CLI token is given only to commands that may
+    /// talk to the server ([`credential_command`]), so hooks, filters and
+    /// other programs run by `status`, `add` or `commit` never see it.
+    fn git_command_for(&self, args: &[&str]) -> std::process::Command {
+        self.git_command_with(credential_command(args))
+    }
+
+    fn git_command_with(&self, with_token: bool) -> std::process::Command {
         let mut cmd = crate::process::command("git");
         cmd.current_dir(&self.path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "Never")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
             .env_remove(TOKEN_ENV)
             .env_remove(TOKEN_HOSTS_ENV);
+        harden_git(&mut cmd, true);
         for cfg in [
             "core.autocrlf=false",
             "core.quotepath=false",
             "core.precomposeunicode=true",
             "commit.gpgsign=false",
-            "core.fsmonitor=false",
             "core.untrackedCache=false",
             "advice.detachedHead=false",
             "safe.directory=*",
@@ -2681,7 +2788,7 @@ impl Repo {
         if cfg!(windows) {
             cmd.arg("-c").arg("core.longpaths=true");
         }
-        if let Some(token) = &self.http_token {
+        if let (Some(token), true) = (&self.http_token, with_token) {
             // The empty value clears the configured helpers first.
             cmd.arg("-c")
                 .arg("credential.helper=")
@@ -2722,7 +2829,7 @@ impl Repo {
         } else {
             None
         };
-        let mut cmd = self.git_command();
+        let mut cmd = self.git_command_for(args);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(tmp) = &lfs_temp {
             cmd.env("GIT_LFS_PROGRESS", tmp.path());
@@ -2758,6 +2865,25 @@ impl Repo {
                 });
             }
         }
+        // Commands that talk to the server get a generous upper bound, so a
+        // server that stops answering cannot hold a sync forever. Local
+        // commands run to completion (killing them could leave a lock).
+        let deadline = command_time_limit(args).map(|limit| std::time::Instant::now() + limit);
+        let timed_out = std::cell::Cell::new(false);
+        let expired = || {
+            let over = deadline.is_some_and(|at| std::time::Instant::now() >= at);
+            if over {
+                timed_out.set(true);
+            }
+            over
+        };
+        let timeout_error = || {
+            Error::message(format!(
+                "git {} が {} 分たっても終わらないので止めました。サーバーが応答していない可能性があります",
+                args.first().copied().unwrap_or(""),
+                command_time_limit(args).map_or(0, |limit| limit.as_secs() / 60)
+            ))
+        };
         // Write stdin on another thread. cat-file --batch prints as it reads,
         // and a full stdout pipe would deadlock a single-threaded write.
         let writer = if let Some(data) = stdin_data {
@@ -2830,11 +2956,14 @@ impl Repo {
             } else {
                 std::time::Duration::from_millis(80)
             };
-            let mut never_stop = || false;
-            let stop_cb: &mut dyn FnMut() -> bool = match abort.as_mut() {
-                Some(check) => &mut **check,
-                None => &mut never_stop,
+            let mut stop_or_expired = || {
+                expired()
+                    || match abort.as_mut() {
+                        Some(check) => check(),
+                        None => false,
+                    }
             };
+            let stop_cb: &mut dyn FnMut() -> bool = &mut stop_or_expired;
             let wait_res = crate::process::wait_with_progress(
                 child,
                 poll,
@@ -2865,6 +2994,7 @@ impl Repo {
                     }
                     output
                 }
+                None if timed_out.get() => return Err(timeout_error()),
                 None => {
                     return Err(Error::UnityInterrupted {
                         operation: args.join(" "),
@@ -2872,15 +3002,23 @@ impl Repo {
                 }
             }
         } else if let Some(check) = abort.as_mut() {
-            match crate::process::wait_with_stop(child, ABORT_POLL, check)
+            match crate::process::wait_with_stop(child, ABORT_POLL, &mut || expired() || check())
                 .map_err(|err| Error::io(&self.path, err))?
             {
                 Some(output) => output,
+                None if timed_out.get() => return Err(timeout_error()),
                 None => {
                     return Err(Error::UnityInterrupted {
                         operation: args.join(" "),
                     })
                 }
+            }
+        } else if deadline.is_some() {
+            match crate::process::wait_with_stop(child, ABORT_POLL, &mut || expired())
+                .map_err(|err| Error::io(&self.path, err))?
+            {
+                Some(output) => output,
+                None => return Err(timeout_error()),
             }
         } else {
             child
@@ -2969,6 +3107,7 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["hash-object", "-t", "tree", "--stdin"] => true,
         ["commit-tree", tree, "-m", message] => is_oid(tree) && message_ok(message),
         ["remote", "get-url", "origin"] => true,
+        ["remote", "get-url", "--push", "origin"] => true,
         ["remote", "add", "origin", url] => remote_url_ok(url),
         ["ls-remote", "origin", name] => remote_ref_ok(name),
         ["fetch", "origin", spec] => fetch_spec_ok(spec),
@@ -2979,6 +3118,7 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["log", "-1", "--format=%cI", "HEAD"] => true,
         ["merge", "--ff-only", rev] if *rev == "origin/main" || is_oid(rev) => true,
         ["reset", "--keep", rev] if *rev == "origin/main" || is_oid(rev) => true,
+        ["diff-tree", "-r", "-z", "--no-renames", "HEAD", "refs/remotes/origin/main"] => true,
         ["diff", "--name-status", left, right] => revision_ok(left) && revision_ok(right),
         ["diff", "--cached", "--name-status", "--no-renames", "-z"] => true,
         ["diff", "--name-status", "--no-renames", left, right] => {
@@ -3073,7 +3213,15 @@ fn validate_remote_url(url: &str) -> Result<()> {
 
 fn remote_url_ok(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
+    // `<transport>::<address>` runs a remote helper (`ext::` runs a command).
+    let helper = url.split_once("::").is_some_and(|(head, _)| {
+        !head.is_empty()
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
     !url.is_empty()
+        && !helper
         && !url.starts_with('-')
         && !remote_has_userinfo(url)
         && !lower.contains("token=")
@@ -3322,7 +3470,13 @@ fn parse_rfc3339_millis(value: &str) -> Option<i64> {
     let year: i32 = dates.next()?.parse().ok()?;
     let month: u32 = dates.next()?.parse().ok()?;
     let day: u32 = dates.next()?.parse().ok()?;
-    if dates.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // RFC 3339 years have four digits. The value comes from the lock commit
+    // on the server, so a huge year must not overflow the arithmetic below.
+    if dates.next().is_some()
+        || !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
     let (hms, frac) = time
@@ -3338,6 +3492,9 @@ fn parse_rfc3339_millis(value: &str) -> Option<i64> {
     }
     let millis = match frac {
         Some(frac) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let digits: String = frac.chars().take(3).collect();
             let padded = format!("{digits:0<3}");
             padded.parse::<i64>().ok()?
@@ -3345,17 +3502,19 @@ fn parse_rfc3339_millis(value: &str) -> Option<i64> {
         None => 0,
     };
     let days = days_from_civil(year, month, day)?;
-    Some(
-        days * 86_400_000
-            + i64::from(hour) * 3_600_000
-            + i64::from(minute) * 60_000
-            + i64::from(second) * 1000
-            + millis,
-    )
+    days.checked_mul(86_400_000)?
+        .checked_add(i64::from(hour) * 3_600_000)?
+        .checked_add(i64::from(minute) * 60_000)?
+        .checked_add(i64::from(second) * 1000)?
+        .checked_add(millis)
 }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
-    let y = if month <= 2 { year - 1 } else { year };
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64;
     let mp = if month > 2 { month - 3 } else { month + 9 };
@@ -3407,6 +3566,106 @@ fn progress_command_spec(args: &[&str]) -> Option<ProgressCommandSpec> {
             is_push: true,
             uses_lfs_log: true,
         }),
+        _ => None,
+    }
+}
+
+/// Commands that may need the server's credentials: the transfers
+/// themselves, and the ones that can check files out (the LFS smudge
+/// filter downloads what it does not have).
+fn credential_command(args: &[&str]) -> bool {
+    network_command(args)
+        || matches!(
+            args.first(),
+            Some(&("lfs" | "merge" | "reset" | "checkout" | "worktree" | "pull" | "clone"))
+        )
+}
+
+/// The `core.hooksPath` of every engine git call: a place that holds no
+/// hooks, so hooks shipped in a received or copied `.git` (or written there
+/// by any other program) never run. The engine itself needs none: every
+/// push of `main` or a conflict branch is preceded by an explicit
+/// `git lfs push`, LFS files are written by `git lfs checkout`, and the
+/// lock push already passes `--no-verify`. `/dev/null` cannot contain
+/// files. On Windows a per-user temp folder that is never created is used
+/// (not a `\\?\` path, which Git for Windows cannot spawn from).
+pub(crate) fn no_hooks_path() -> String {
+    if cfg!(windows) {
+        let dir = std::env::temp_dir().join("vcc-git-sync-no-hooks");
+        let text = dir.to_string_lossy().replace('\\', "/");
+        text.strip_prefix("//?/")
+            .map(str::to_string)
+            .unwrap_or(text)
+    } else {
+        "/dev/null".to_string()
+    }
+}
+
+/// Environment and `-c` settings for every git the engine starts, also
+/// outside [`Repo`] (init, clone, read-only checks), so that the config of
+/// a project folder cannot make git run programs or follow links.
+///
+/// - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+///   `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`:
+///   removed, they would point git at another repository than the folder.
+/// - `GIT_CONFIG_PARAMETERS` / `GIT_CONFIG_COUNT`: removed, only the
+///   engine's own `-c` values apply.
+/// - `GIT_EXEC_PATH`: removed, it would replace every git sub-program; git
+///   finds its own without it.
+/// - `GIT_ASKPASS=""` and `core.askPass=`: no prompt program (a repository
+///   can name one in its config). Prompts are off anyway
+///   (`GIT_TERMINAL_PROMPT=0`); credential helpers are not affected.
+/// - Kept: the global and system config (`GIT_CONFIG_GLOBAL`/`SYSTEM`)
+///   and `GIT_SSH`/`GIT_SSH_COMMAND`. They are the user's own set-up, not
+///   something a project or a server can change, and credential helpers
+///   live there.
+///
+/// `-c`: `core.hooksPath` ([`no_hooks_path`], unless `hooks` is false, for
+/// `git lfs install`, which writes its hooks into that place),
+/// `core.fsmonitor=false` (no program on `status`), `core.symlinks=false`
+/// (a symlink from the server is checked out as a plain file), and
+/// `protocol.ext.allow=never` (no `ext::` remote runs a command even if the
+/// user's config allows it).
+pub(crate) fn harden_git(cmd: &mut std::process::Command, hooks: bool) {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "Never")
+        .env("GIT_ASKPASS", "");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXEC_PATH",
+    ] {
+        cmd.env_remove(key);
+    }
+    if hooks {
+        cmd.arg("-c")
+            .arg(format!("core.hooksPath={}", no_hooks_path()));
+    }
+    for cfg in [
+        "core.fsmonitor=false",
+        "core.symlinks=false",
+        "core.askPass=",
+        "protocol.ext.allow=never",
+    ] {
+        cmd.arg("-c").arg(cfg);
+    }
+}
+
+/// Upper bound for a git command that talks to the server. Transfers of
+/// large LFS files over a slow link can take hours, so the bound is wide;
+/// a ref listing is small.
+fn command_time_limit(args: &[&str]) -> Option<std::time::Duration> {
+    const HOUR: u64 = 60 * 60;
+    match args.first() {
+        Some(&"ls-remote") => Some(std::time::Duration::from_secs(10 * 60)),
+        _ if network_command(args) => Some(std::time::Duration::from_secs(6 * HOUR)),
         _ => None,
     }
 }
@@ -3651,6 +3910,7 @@ fn parse_cat_file_batch(stdout: &[u8]) -> Vec<Option<PointerMeta>> {
         .collect()
 }
 
+#[cfg(test)]
 fn unquote(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -3698,15 +3958,94 @@ fn porcelain_lfs_paths(porcelain: &str, lfs_paths: &[&str]) -> Vec<String> {
 }
 
 fn porcelain_path(line: &str) -> Option<String> {
-    let rest = line.get(3..)?.trim();
-    if rest.is_empty() {
-        return None;
+    porcelain_paths(line).into_iter().next()
+}
+
+/// The paths of one `git status --porcelain=v1` line: the path, or for a
+/// rename or copy the new path and then the old one. A name git put in
+/// quotes (it holds `"`, `\`, a tab or another control character) is
+/// unescaped, and ` -> ` is a separator only on a rename or copy line, so a
+/// file named `a -> b` is read as that one name.
+pub(crate) fn porcelain_paths(line: &str) -> Vec<String> {
+    let (Some(code), Some(rest)) = (line.get(..2), line.get(3..)) else {
+        return Vec::new();
+    };
+    if rest.trim().is_empty() {
+        return Vec::new();
     }
-    let path = rest
-        .rsplit_once(" -> ")
-        .map(|(_, new_path)| new_path)
-        .unwrap_or(rest);
-    Some(unquote(path))
+    let renamed = code.contains(['R', 'C']);
+    if !renamed {
+        return vec![porcelain_name(rest)];
+    }
+    let (old, new) = if rest.starts_with('"') {
+        match take_c_quoted(rest) {
+            Some((old, after)) => match after.strip_prefix(" -> ") {
+                Some(new) => (old, porcelain_name(new)),
+                None => return vec![porcelain_name(rest)],
+            },
+            None => return vec![porcelain_name(rest)],
+        }
+    } else {
+        match rest.rsplit_once(" -> ") {
+            Some((old, new)) => (old.to_string(), porcelain_name(new)),
+            None => return vec![porcelain_name(rest)],
+        }
+    };
+    vec![new, old]
+}
+
+/// One name of a porcelain line: unescaped when git quoted it.
+fn porcelain_name(text: &str) -> String {
+    match take_c_quoted(text) {
+        Some((name, "")) => name,
+        _ => text.to_string(),
+    }
+}
+
+/// A C-style quoted string at the start of `text` (as git writes names):
+/// the unescaped name and what follows the closing quote. Octal escapes are
+/// bytes of the UTF-8 name.
+fn take_c_quoted(text: &str) -> Option<(String, &str)> {
+    let body = text.strip_prefix('"')?;
+    let mut bytes = Vec::new();
+    let mut chars = body.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '"' => {
+                let name = String::from_utf8_lossy(&bytes).into_owned();
+                return Some((name, &body[index + 1..]));
+            }
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                let byte = match escaped {
+                    'a' => 0x07,
+                    'b' => 0x08,
+                    't' => b'\t',
+                    'n' => b'\n',
+                    'v' => 0x0b,
+                    'f' => 0x0c,
+                    'r' => b'\r',
+                    '"' => b'"',
+                    '\\' => b'\\',
+                    '0'..='7' => {
+                        let mut value = escaped.to_digit(8)?;
+                        for _ in 0..2 {
+                            let (_, digit) = chars.next()?;
+                            value = value * 8 + digit.to_digit(8)?;
+                        }
+                        u8::try_from(value).ok()?
+                    }
+                    _ => return None,
+                };
+                bytes.push(byte);
+            }
+            other => {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    None
 }
 
 fn lfs_without_binary(attributes_need_lfs: bool) -> LfsRestoreReport {
@@ -4031,6 +4370,17 @@ mod tests {
         assert!(!is_stale("2999-01-01T00:00:00Z"));
         assert!(is_stale("2000-01-01T00:00:00Z"));
         assert!(!is_stale("not-a-date"));
+        // Server-controlled text: no overflow, just "not a date".
+        for odd in [
+            "2147483647-12-31T23:59:59Z",
+            "-2147483648-01-01T00:00:00Z",
+            "999999999-01-01T00:00:00Z",
+            "2026-12-02T10:15:00.-1Z",
+        ] {
+            assert_eq!(parse_rfc3339_millis(odd), None, "{odd}");
+            assert!(!is_stale(odd));
+        }
+        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:01.5Z"), Some(1500));
     }
 
     #[test]
@@ -4057,6 +4407,37 @@ mod tests {
         .is_none());
         let renamed = porcelain_path("R  Assets/old.png -> Assets/new.png").unwrap();
         assert_eq!(renamed, "Assets/new.png");
+    }
+
+    #[test]
+    fn porcelain_names_are_unquoted_and_arrows_split_only_renames() {
+        assert_eq!(
+            porcelain_paths("?? Assets/a -> b.txt"),
+            vec!["Assets/a -> b.txt".to_string()]
+        );
+        assert_eq!(
+            porcelain_paths(r#"?? "Assets/tab\there \"q\" \\ x.txt""#),
+            vec!["Assets/tab\there \"q\" \\ x.txt".to_string()]
+        );
+        assert_eq!(
+            porcelain_paths(r#" M "Assets/\343\201\202.txt""#),
+            vec!["Assets/あ.txt".to_string()]
+        );
+        assert_eq!(
+            porcelain_paths(r#"R  "Assets/old\t1.png" -> Assets/new.png"#),
+            vec![
+                "Assets/new.png".to_string(),
+                "Assets/old\t1.png".to_string()
+            ]
+        );
+        assert_eq!(
+            porcelain_paths("R  Assets/old.png -> \"Assets/n\\\"w.png\""),
+            vec!["Assets/n\"w.png".to_string(), "Assets/old.png".to_string()]
+        );
+        assert!(porcelain_paths("M").is_empty());
+        // Broken quoting falls back to the text as written, without a panic.
+        assert_eq!(porcelain_paths(r#"?? "Assets/\9""#).len(), 1);
+        assert_eq!(porcelain_paths("?? \"Assets/\\").len(), 1);
     }
 
     #[test]
@@ -4225,6 +4606,102 @@ mod tests {
             .unwrap();
         assert!(init.status.success());
         dir
+    }
+
+    #[test]
+    fn only_server_commands_have_a_time_limit() {
+        assert!(command_time_limit(&["status", "--porcelain=v1"]).is_none());
+        assert!(command_time_limit(&["add", "-A"]).is_none());
+        assert!(command_time_limit(&["commit", "-m", "x"]).is_none());
+        let refs = command_time_limit(&["ls-remote", "origin", "refs/heads/main"]).unwrap();
+        let push = command_time_limit(&["push", "origin", "main:refs/heads/main"]).unwrap();
+        let lfs = command_time_limit(&["lfs", "push", "origin", "main"]).unwrap();
+        assert!(refs >= std::time::Duration::from_secs(60));
+        assert!(push >= std::time::Duration::from_secs(60 * 60) && lfs == push);
+    }
+
+    #[test]
+    fn the_token_is_only_in_the_environment_of_server_commands() {
+        let token = "tok-scope-0123456789-env";
+        let dir = temp_git_dir("token-env-scope");
+        let repo = Repo::open(&dir)
+            .unwrap()
+            .with_http_token(token)
+            .unwrap()
+            .allow_http_token_for("https://sync.example.test/alice/project.git");
+        let has_token = |args: &[&str]| {
+            let cmd = repo.git_command_for(args);
+            let env = cmd
+                .get_envs()
+                .any(|(key, value)| key == TOKEN_ENV && value.is_some());
+            let helper = cmd
+                .get_args()
+                .any(|arg| arg.to_string_lossy().starts_with("credential.helper"));
+            assert_eq!(env, helper, "{args:?}");
+            env
+        };
+        assert!(has_token(&["fetch", "origin"]));
+        assert!(has_token(&["push", "origin", "main:refs/heads/main"]));
+        assert!(has_token(&["lfs", "push", "origin", "main"]));
+        assert!(has_token(&["merge", "--ff-only", "origin/main"]));
+        assert!(!has_token(&["status", "--porcelain=v1"]));
+        assert!(!has_token(&["add", "-A"]));
+        assert!(!has_token(&["commit", "-m", "x"]));
+        // An inherited value never leaks into a local command either.
+        let cmd = repo.git_command_for(&["status"]);
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == TOKEN_ENV && value.is_none()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_and_programs_from_the_repository_config_do_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_git_dir("hardening");
+        let marker = dir.with_extension("ran");
+        let _ = fs::remove_dir_all(&marker);
+        fs::create_dir_all(&marker).unwrap();
+        let script = |name: &str| {
+            format!(
+                "#!/bin/sh\ntouch '{}'\nexit 0\n",
+                marker.join(name).display()
+            )
+        };
+        let own_hooks = dir.join(".git").join("hooks");
+        fs::create_dir_all(&own_hooks).unwrap();
+        let other_hooks = dir.join("Assets-hooks");
+        fs::create_dir_all(&other_hooks).unwrap();
+        for hooks in [&own_hooks, &other_hooks] {
+            for hook in ["pre-commit", "post-commit", "reference-transaction"] {
+                let path = hooks.join(hook);
+                fs::write(&path, script(hook)).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let fsmonitor = dir.join("fsmonitor.sh");
+        fs::write(&fsmonitor, script("fsmonitor")).unwrap();
+        fs::set_permissions(&fsmonitor, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.join(".git").join("config");
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[core] hooksPath = Assets-hooks\n\tfsmonitor = {}\n",
+            fsmonitor.display()
+        ));
+        fs::write(&config, text).unwrap();
+        fs::write(dir.join("A.txt"), "a\n").unwrap();
+        let repo = Repo::open(&dir).unwrap();
+        repo.run_ok(&["add", "-A"]).unwrap();
+        repo.run_ok(&["status", "--porcelain=v1"]).unwrap();
+        repo.run_ok(&["commit", "-m", "x"]).unwrap();
+        let ran: Vec<_> = fs::read_dir(&marker)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(ran.is_empty(), "ran: {ran:?}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&marker);
     }
 
     #[test]
@@ -4492,6 +4969,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origin_with_another_push_url_or_rewrite_is_refused() {
+        let url = "https://forgejo.example.test/alice/proj.git";
+        for extra in [
+            "\tpushurl = https://evil.example.test/alice/proj.git\n".to_string(),
+            "[remote \"origin\"] pushurl = https://evil.example.test/alice/proj.git\n"
+                .to_string(),
+            "[Remote \"origin\"]\n\tpushurl = https://evil.example.test/alice/proj.git\n"
+                .to_string(),
+            "[url\t\"https://evil.example.test/\"]\n\tpushInsteadOf = https://forgejo.example.test/\n"
+                .to_string(),
+            "[url \"https://evil.example.test/\"]\n\tinsteadOf = https://forgejo.example.test/\n"
+                .to_string(),
+        ] {
+            let dir = temp_git_dir("origin-pushurl");
+            let repo = Repo::open(&dir).unwrap();
+            repo.ensure_origin(url).unwrap();
+            let cfg_path = dir.join(".git").join("config");
+            let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+            cfg.push_str(&extra);
+            fs::write(&cfg_path, cfg).unwrap();
+            assert_eq!(repo.fast_origin_url(), None, "{extra}");
+            assert!(repo.ensure_origin(url).is_err(), "{extra}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        assert!(!remote_url_ok("ext::sh -c touch% /tmp/x"));
+        assert!(!remote_url_ok("fd::3"));
+        assert!(remote_url_ok("http://[::1]:3000/alice/proj.git"));
+        assert!(remote_url_ok("file:///tmp/remote.git"));
     }
 
     #[test]

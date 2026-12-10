@@ -41,8 +41,8 @@ use vcc_git_sync::git_ops::{
     LockView, Repo, StatusReport,
 };
 use vcc_git_sync::onboard::{
-    abandon, onboard, prepare_for, CloneToken, OnboardPlan, OnboardReport, OnboardRequest,
-    ServerListing,
+    abandon_with_server, onboard, prepare_for, CloneToken, OnboardPlan, OnboardReport,
+    OnboardRequest, ServerListing,
 };
 use vcc_git_sync::packages::{
     classify_packages_with, observe_resolve, PackageReport, ResolveObservation,
@@ -882,6 +882,10 @@ fn app_command(
             let row = listed_row(&options, &path)?;
             let in_place = start_mode(&row, in_place)?;
             let conn = open_server(&options, &server)?;
+            if in_place {
+                // The in-folder record counts only with this PC's own note.
+                vcc_git_sync::registry::record_started_here(&options, &path)?;
+            }
             let report = onboard(
                 &OnboardRequest {
                     path: path.clone(),
@@ -925,7 +929,13 @@ fn app_command(
             if row.onboard != "retry" {
                 return Err(Error::message("途中の取り込みはありません"));
             }
-            let report = abandon(&path)?;
+            // The journal's remote is contacted only on the saved server
+            // (or a local folder, for `--local-server`).
+            let settings = AutoSettings::load(&options.config_path);
+            let server = Some(settings.server_url.trim())
+                .filter(|url| !url.is_empty())
+                .map(str::to_string);
+            let report = abandon_with_server(&path, server.as_deref())?;
             emit(json, &report, || print_start(&report, None));
             Ok(())
         }

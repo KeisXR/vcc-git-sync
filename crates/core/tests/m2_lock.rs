@@ -879,19 +879,41 @@ fn read_state_json(repo: &Path) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
-fn install_pre_push_advance(clone: &Path, bare: &Path, flag: &Path) {
-    let hooks = clone.join(".git").join("hooks");
+/// When `flag` exists, the next push of `main` from any PC finds the
+/// server's `main` moved to the commit named in `flag`, as if another PC
+/// pushed in between (the push is refused with "incorrect old value").
+/// A server-side hook: hooks in a project's own `.git` never run, because
+/// every engine git call points `core.hooksPath` at nothing.
+fn install_pre_push_advance(_clone: &Path, bare: &Path, flag: &Path) {
+    let hooks_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(bare)
+        .args(["config", "--get", "core.hooksPath"])
+        .output()
+        .unwrap();
+    let configured = String::from_utf8_lossy(&hooks_out.stdout)
+        .trim()
+        .to_string();
+    let hooks = if configured.is_empty() {
+        bare.join("hooks")
+    } else {
+        PathBuf::from(configured)
+    };
     fs::create_dir_all(&hooks).unwrap();
-    let path = hooks.join("pre-push");
-    let bare_s = bare.display().to_string().replace('\\', "/");
+    let path = hooks.join("pre-receive");
     let flag_s = flag.display().to_string().replace('\\', "/");
     let script = format!(
         "#!/bin/sh\n\
          flag=\"{flag_s}\"\n\
-         if [ -f \"$flag\" ]; then\n\
+         main=no\n\
+         while read _old _new ref; do\n\
+           [ \"$ref\" = refs/heads/main ] && main=yes\n\
+         done\n\
+         if [ \"$main\" = yes ] && [ -f \"$flag\" ]; then\n\
            target=$(tr -d '\\r\\n' < \"$flag\")\n\
            rm -f \"$flag\"\n\
-           git --git-dir=\"{bare_s}\" update-ref refs/heads/main \"$target\"\n\
+           unset GIT_QUARANTINE_PATH\n\
+           git update-ref refs/heads/main \"$target\"\n\
          fi\n\
          exit 0\n"
     );
