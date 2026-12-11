@@ -986,6 +986,12 @@ impl AppService {
         if row.onboard != "copy" || !row.in_place {
             return Err(Error::message(row.switch_reason));
         }
+        // This PC's own note that the start happens here; the record the
+        // start writes inside the folder counts only together with it.
+        match self.registry_lock.lock() {
+            Ok(_registry) => crate::registry::record_started_here(&self.registry, path)?,
+            Err(_) => return Err(Error::Busy),
+        }
         let ctx = self.progress_context("onboard", Some(path));
         let mut guard = OperationGuard::start(ctx.as_ref(), "取り込みを準備中");
         let res = (|| -> Result<OnboardReport> {
@@ -1232,7 +1238,8 @@ impl AppService {
         if row.onboard != "retry" {
             return Err(Error::message("途中の取り込みはありません"));
         }
-        onboard::abandon(path)
+        let server = self.server_url().ok();
+        onboard::abandon_with_server(path, server.as_deref())
     }
 
     /// List ②: synced projects on the server that this PC does not have.
@@ -1482,10 +1489,11 @@ fn record(log: &Arc<Mutex<NoticeLog>>, notice: SyncNotice) {
 }
 
 fn origin_of(path: &Path) -> Result<String> {
-    let output = crate::process::command("git")
+    let mut cmd = crate::process::command("git");
+    crate::git_ops::harden_git(&mut cmd, true);
+    let output = cmd
         .current_dir(path)
         .args(["remote", "get-url", "origin"])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|err| Error::message(format!("git: {err}")))?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1948,7 +1956,9 @@ fn finish_reason(text: String, report: &EngineReport) -> String {
 
 /// `git status --short`, read-only (`--no-optional-locks`).
 fn short_status(project: &Path) -> Result<(Vec<String>, usize)> {
-    let output = crate::process::command("git")
+    let mut cmd = crate::process::command("git");
+    crate::git_ops::harden_git(&mut cmd, true);
+    let output = cmd
         .current_dir(project)
         .args([
             "--no-optional-locks",
@@ -1957,7 +1967,6 @@ fn short_status(project: &Path) -> Result<(Vec<String>, usize)> {
             "status",
             "--short",
         ])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|err| Error::message(format!("git: {err}")))?;
     if !output.status.success() {

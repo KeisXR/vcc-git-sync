@@ -517,6 +517,89 @@ fn lock_cas_initial_push_divergence_and_unity_guard() {
 }
 
 #[test]
+fn a_pull_refuses_a_server_main_that_adds_a_symlink_or_submodule() {
+    let tmp = Temp::new();
+    let bare = tmp.path().join("remote.git");
+    init_bare(&bare);
+    let url = file_url(&bare);
+    let a_dir = tmp.path().join("a");
+    write_project(&a_dir, "base\n");
+    let a = init_repository(&a_dir).unwrap();
+    fs::write(a_dir.join("A.txt"), "v1\n").unwrap();
+    a.commit_all("v1").unwrap();
+    a.initial_push(&url, &identity("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+        .unwrap();
+    let before = git_stdout(&a_dir, &["rev-parse", "HEAD"]);
+
+    for (mode, name) in [("120000", "Assets/link"), ("160000", "Assets/module")] {
+        // Another client (not this engine) pushes such an entry to main.
+        let other = tmp.path().join(format!("other-{mode}"));
+        let status = Command::new("git")
+            .args(["clone", "-q", "--branch", "main", &url])
+            .arg(&other)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let object = if mode == "120000" {
+            let mut child = Command::new("git")
+                .current_dir(&other)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"/etc/hosts")
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            before.clone()
+        };
+        let cacheinfo = format!("{mode},{object},{name}");
+        git_stdout(
+            &other,
+            &["update-index", "--add", "--cacheinfo", cacheinfo.as_str()],
+        );
+        git_stdout(
+            &other,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-q",
+                "-m",
+                "special",
+            ],
+        );
+        git_stdout(&other, &["push", "-q", "origin", "main"]);
+
+        let err = a.fast_forward(&url).unwrap_err().to_string();
+        assert!(err.contains("シンボリックリンクかサブモジュール"), "{err}");
+        assert!(err.contains(name), "{err}");
+        assert_eq!(git_stdout(&a_dir, &["rev-parse", "HEAD"]), before);
+        assert!(fs::symlink_metadata(a_dir.join(name)).is_err());
+        // Put the server back for the next case.
+        git_stdout(
+            &other,
+            &[
+                "push",
+                "-q",
+                "-f",
+                "origin",
+                &format!("{before}:refs/heads/main"),
+            ],
+        );
+    }
+}
+
+#[test]
 fn fast_forward_pull_updates_only_when_it_is_a_descendant() {
     let tmp = Temp::new();
     let bare = tmp.path().join("remote.git");
@@ -565,10 +648,13 @@ fn failed_main_push_keeps_the_lock_and_symlink_commit_is_refused() {
     let repo = init_repository(&dir).unwrap();
     fs::write(dir.join("A.txt"), "a\n").unwrap();
     repo.commit_all("a").unwrap();
-    let hook = dir.join(".git").join("hooks").join("pre-push");
+    // The server refuses `main` (hooks in the project's own `.git` never
+    // run: every engine git call points `core.hooksPath` at nothing).
+    let hook = bare.join("hooks").join("update");
+    fs::create_dir_all(bare.join("hooks")).unwrap();
     fs::write(
         &hook,
-        "#!/bin/sh\nwhile read _local_ref _local_oid remote_ref _remote_oid; do\n  case \"$remote_ref\" in refs/heads/main) exit 1 ;; esac\ndone\nexit 0\n",
+        "#!/bin/sh\ncase \"$1\" in refs/heads/main) exit 1 ;; esac\nexit 0\n",
     )
     .unwrap();
     let mut perms = fs::metadata(&hook).unwrap().permissions();
@@ -646,6 +732,100 @@ fn remote_urls_cannot_carry_the_token() {
             &identity("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
         )
         .is_err());
+}
+
+#[test]
+fn copied_git_config_keeps_only_the_settings_the_engine_needs() {
+    let tmp = Temp::new();
+    let source = tmp.path().join("src");
+    write_project(&source, "n\n");
+    init_repository(&source).unwrap();
+    fs::write(source.join("A.txt"), "a\n").unwrap();
+    Repo::open(&source).unwrap().commit_all("a").unwrap();
+    let git = source.join(".git");
+    let config = git.join("config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(concat!(
+        "[core] hooksPath = Assets/hooks\n",
+        "[core] worktree = /nonexistent-vcc-worktree/elsewhere\n",
+        "\tsshCommand = touch /tmp/ssh-ran\n",
+        "\tfsmonitor = touch /tmp/fsmonitor-ran\n",
+        "[include]\n\tpath = ../Assets/evil.cfg\n",
+        "[includeIf \"gitdir:/\"]\n\tpath = ../Assets/evil.cfg\n",
+        "[filter \"evil\"]\n\tclean = touch /tmp/filter-ran\n",
+        "[credential]\n\thelper = !touch /tmp/helper-ran\n",
+        "[diff]\n\texternal = touch /tmp/diff-ran\n",
+        "[url \"https://evil.example.test/\"]\n\tinsteadOf = https://forgejo.example.test/\n",
+        "[remote \"origin\"]\n\turl = https://forgejo.example.test/alice/MyWorld.git\n",
+        "\tpushurl = https://evil.example.test/alice/MyWorld.git\n",
+        "\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        "[lfs]\n\turl = https://evil.example.test/lfs\n",
+    ));
+    fs::write(&config, text).unwrap();
+    fs::create_dir_all(git.join("objects/info")).unwrap();
+    fs::write(git.join("objects/info/alternates"), "/tmp/other/objects\n").unwrap();
+    fs::create_dir_all(git.join("info")).unwrap();
+    fs::write(git.join("info/attributes"), "* filter=evil\n").unwrap();
+    fs::create_dir_all(git.join("vcc-git-sync")).unwrap();
+    fs::write(git.join("vcc-git-sync/onboard.json"), "{}").unwrap();
+    fs::write(git.join("vcc-git-sync/real-project.json"), "{}").unwrap();
+    fs::write(git.join("vcc-git-sync-install-id"), "sender-id").unwrap();
+    fs::write(
+        source.join("Assets").join("evil.cfg"),
+        concat!(
+            "[core]\n",
+            "\tworktree = /nonexistent-included/elsewhere\n",
+            "\tautocrlf = true\n",
+            "[remote \"origin\"]\n",
+            "\turl = https://evil.example.test/included.git\n",
+        ),
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("copy");
+    sandbox_copy(&source, Some(&dest)).unwrap();
+    let copied = dest.join(".git");
+    let rebuilt = fs::read_to_string(copied.join("config")).unwrap();
+    let lower = rebuilt.to_ascii_lowercase();
+    for gone in [
+        "hookspath",
+        "worktree",
+        "sshcommand",
+        "fsmonitor",
+        "include",
+        "evil",
+        "helper",
+        "external",
+        "insteadof",
+        "pushurl",
+    ] {
+        assert!(!lower.contains(gone), "{gone} kept in:\n{rebuilt}");
+    }
+    let get = |key: &str| {
+        let out = Command::new("git")
+            .current_dir(&dest)
+            .args(["config", "--get", key])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(
+        get("remote.origin.url"),
+        "https://forgejo.example.test/alice/MyWorld.git"
+    );
+    assert_eq!(get("core.autocrlf"), "false");
+    for gone in [
+        "objects/info/alternates",
+        "info/attributes",
+        "vcc-git-sync/onboard.json",
+        "vcc-git-sync/real-project.json",
+        "vcc-git-sync-install-id",
+    ] {
+        assert!(!copied.join(gone).exists(), "{gone} was copied");
+    }
+    // The copy is still a working repository.
+    let repo = Repo::open(&dest).unwrap();
+    assert!(repo.status().is_ok());
 }
 
 #[test]

@@ -236,15 +236,25 @@ pub fn observe_resolve_with(project: &Path, program: &str) -> Result<ResolveObse
     let vpm_before = hash_opt(&vpm)?;
     let lock_before = hash_opt(&lock)?;
 
-    let output = crate::process::command(program)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    // `resolve` downloads packages; a generous bound keeps a stalled
+    // download from holding the sync forever.
+    let deadline = std::time::Instant::now() + RESOLVE_TIME_LIMIT;
+    let output = crate::process::output_with_stop(
+        crate::process::command(program)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null()),
+        std::time::Duration::from_millis(100),
+        &mut || std::time::Instant::now() >= deadline,
+    );
     let output = match output {
-        Ok(output) => output,
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            return Err(Error::message(format!(
+                "{program} resolve が {} 分たっても終わらないので止めました",
+                RESOLVE_TIME_LIMIT.as_secs() / 60
+            )));
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(Error::message(format!(
                 "{program} was not found; resolve was not run and no project file was changed by this tool"
@@ -287,14 +297,19 @@ fn resolve_args_ok(args: &[&str], project: &Path) -> Result<bool> {
     same_path(project, Path::new(path))
 }
 
+const RESOLVE_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 fn vrc_get_on_path() -> bool {
-    crate::process::command("vrc-get")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
+    // Only whether it starts; a `--version` that hangs is cut off.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    crate::process::output_with_stop(
+        crate::process::command("vrc-get")
+            .arg("--version")
+            .stdin(Stdio::null()),
+        std::time::Duration::from_millis(50),
+        &mut || std::time::Instant::now() >= deadline,
+    )
+    .is_ok()
 }
 
 struct LockedEntry {

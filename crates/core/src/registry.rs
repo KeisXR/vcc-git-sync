@@ -13,6 +13,7 @@
 //! `refs/heads/main` and whose `origin` URL is already set.
 //! The ALCOM database is only read through [`crate::catalog::list_projects`].
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -345,6 +346,56 @@ pub fn registry_options(config: Option<&Path>, vcc_root: Option<&Path>) -> Regis
     }
 }
 
+/// `started-here.json` next to `config.toml`: the folders where this PC
+/// started sync in place. The record inside a folder
+/// (`.git/vcc-git-sync/real-project.json`) counts only for a folder listed
+/// here or kept as a row of `config.toml`; a folder received from someone
+/// else can carry the record, but not this PC's config.
+pub fn started_here_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("started-here.json")
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StartedHere {
+    v: u32,
+    paths: Vec<String>,
+}
+
+fn started_here_trusted(config_path: &Path) -> HashSet<String> {
+    fs::read(started_here_path(config_path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<StartedHere>(&bytes).ok())
+        .filter(|record| record.v == 1)
+        .map(|record| record.paths.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Remember that the user starts sync in place at `project` on this PC.
+/// Called by the "start sync here" operation before it writes the record
+/// inside the folder (and so before a stopped start needs a retry).
+pub fn record_started_here(options: &RegistryOptions, project: &Path) -> Result<()> {
+    reject_config_location(&options.config_path, &options.vcc_root)?;
+    reject_config_inside_project(&options.config_path, project)?;
+    let key = path_key(project).map_err(|_| Error::message(NOT_LISTED))?;
+    let path = started_here_path(&options.config_path);
+    let mut record = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<StartedHere>(&bytes).ok())
+        .filter(|record| record.v == 1)
+        .unwrap_or_default();
+    if record.paths.contains(&key) {
+        return Ok(());
+    }
+    record.v = 1;
+    record.paths.push(key);
+    if let Some(dir) = path.parent() {
+        crate::pathsafe::create_real_dir(dir)?;
+    }
+    let mut text = serde_json::to_string_pretty(&record)?;
+    text.push('\n');
+    crate::pathsafe::replace_file(&path, text.as_bytes())
+}
+
 /// Read the ALCOM list and merge it with user choices. Does not write.
 pub fn list_registry(options: &RegistryOptions) -> Result<RegistryReport> {
     let loaded = load_config(&options.config_path)?;
@@ -382,7 +433,7 @@ pub fn set_enabled(
     let in_catalog = report_source_is_catalog(&row);
     let mut document = loaded.document;
     if enabled {
-        let facts = inspect_folder(project)?;
+        let facts = inspect_folder(project, true)?;
         let origin = facts.origin.ok_or_else(|| Error::message(NOT_REPO))?;
         if let Some(table) = document.project_mut(&row.normalized_path) {
             fill_enabled(table, &row, &origin, in_catalog);
@@ -524,7 +575,7 @@ pub fn relocate(
     let Some(stored) = loaded.rows.iter().find(|r| r.key == row.normalized_path) else {
         return Err(Error::message(NOT_STORED));
     };
-    let facts = inspect_folder(new_path)?;
+    let facts = inspect_folder(new_path, true)?;
     if facts.symlink {
         return Err(Error::message(SYMLINK));
     }
@@ -773,6 +824,7 @@ fn compose(options: &RegistryOptions, loaded: &Loaded) -> Result<RegistryReport>
         }
     }
 
+    let started = started_here_trusted(&options.config_path);
     let mut projects = Vec::new();
     let mut used = vec![false; loaded.rows.len()];
     for listed in &catalog.projects {
@@ -784,7 +836,7 @@ fn compose(options: &RegistryOptions, loaded: &Loaded) -> Result<RegistryReport>
             used[index] = true;
         }
         let stored = stored_index.map(|index| &loaded.rows[index]);
-        projects.push(build_row(listed, stored)?);
+        projects.push(build_row(listed, stored, &started)?);
     }
     for (index, stored) in loaded.rows.iter().enumerate() {
         if used[index] {
@@ -811,12 +863,17 @@ fn compose(options: &RegistryOptions, loaded: &Loaded) -> Result<RegistryReport>
     })
 }
 
-fn build_row(listed: &ListedProject, stored: Option<&Stored>) -> Result<ProjectRow> {
+fn build_row(
+    listed: &ListedProject,
+    stored: Option<&Stored>,
+    started: &HashSet<String>,
+) -> Result<ProjectRow> {
     let path = PathBuf::from(&listed.path);
+    let trusted = stored.is_some() || started.contains(&listed.normalized_path);
     let facts = if listed.record_only {
         missing_facts()
     } else {
-        inspect_folder(&path)?
+        inspect_folder(&path, trusted)?
     };
     let stored_enabled = stored
         .and_then(|row| row.table.get_flag("enabled"))
@@ -841,7 +898,8 @@ fn build_row(listed: &ListedProject, stored: Option<&Stored>) -> Result<ProjectR
 
 fn build_stored_only(stored: &Stored) -> Result<ProjectRow> {
     let path = stored_path(stored);
-    let facts = inspect_folder(Path::new(&path))?;
+    // A row in this PC's config is this PC's own record of the folder.
+    let facts = inspect_folder(Path::new(&path), true)?;
     let stored_source = stored
         .table
         .get_text("source")
@@ -1041,7 +1099,10 @@ fn missing_facts() -> FolderFacts {
     FolderFacts::absent(RECORD_ONLY, false)
 }
 
-fn inspect_folder(path: &Path) -> Result<FolderFacts> {
+/// `trust_record`: whether an in-place start record inside the folder may
+/// make it a sync target. Only this PC's own config can say so
+/// ([`started_here_trusted`]): a received folder can carry the record.
+fn inspect_folder(path: &Path, trust_record: bool) -> Result<FolderFacts> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1065,7 +1126,7 @@ fn inspect_folder(path: &Path) -> Result<FolderFacts> {
         false
     } else {
         match crate::sandbox::real_project_record(path) {
-            Ok(record) => record.is_some(),
+            Ok(record) => record.is_some() && trust_record,
             Err(_) => {
                 mark_reason = Some(MOVED_RECORD.to_string());
                 false

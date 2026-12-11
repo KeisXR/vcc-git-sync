@@ -467,8 +467,10 @@ pub fn parse_git_progress_segment(segment: &str) -> Option<GitProgress> {
     let pct_idx = rest.find('%')?;
     let before_pct = rest[..pct_idx].trim_end();
     let digits_start = before_pct
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map(|i| i + 1)
+        .char_indices()
+        .rfind(|(_, c)| !c.is_ascii_digit())
+        // Step over the whole character: it may be multi-byte (`é5%`).
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let digits = &before_pct[digits_start..];
     if digits.is_empty() {
@@ -519,6 +521,16 @@ pub fn map_git_command_percent(is_push: bool, g: &GitProgress) -> u8 {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn multibyte_text_before_the_percent_does_not_panic() {
+        let parsed = parse_git_progress_segment("remote: Counting objects: é5% (1/20)").unwrap();
+        assert_eq!(parsed.percent, 5);
+        assert_eq!(parsed.current, Some(1));
+        let parsed = parse_git_progress_segment("Receiving objects: \u{fffd}42%").unwrap();
+        assert_eq!(parsed.percent, 42);
+        assert!(parse_git_progress_segment("Counting objects: あ%").is_none());
+    }
 
     #[test]
     fn parses_lfs_progress_with_spaces_and_unicode_paths() {

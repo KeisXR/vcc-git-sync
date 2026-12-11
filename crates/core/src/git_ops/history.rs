@@ -294,55 +294,86 @@ fn hex_prefix_ok(text: &str) -> bool {
     (4..=64).contains(&text.len()) && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Reads `git log -z --name-status` output made with [`LOG_FORMAT`].
+///
+/// The commit subject and the file names are bytes from the commits (a
+/// pusher's choice) and may contain U+001E / U+001F, so the output is not
+/// split on those. It is read as a stream of NUL-terminated tokens instead:
+/// git cuts a subject at its first NUL and a file name cannot hold one, so
+/// a header is always exactly one token, and the subject, which comes last
+/// in the header, keeps whatever separators it contains. After a header
+/// come `status`, `path` token pairs (the first status carries a leading
+/// newline) until the next header.
 fn parse_log(stdout: &str) -> Result<Vec<LoggedCommit>> {
-    let mut commits = Vec::new();
-    for chunk in stdout.split('\u{1e}') {
-        if chunk.trim_matches(['\0', '\n']).is_empty() {
+    let mut commits: Vec<LoggedCommit> = Vec::new();
+    let mut tokens = stdout.split('\0');
+    while let Some(token) = tokens.next() {
+        let token = token.trim_start_matches('\n');
+        if token.is_empty() {
             continue;
         }
-        let (header, rest) = chunk.split_once('\0').unwrap_or((chunk, ""));
-        let mut fields = header.split('\u{1f}');
-        let oid = normalize_oid(fields.next().unwrap_or(""));
-        let parents: Vec<String> = fields
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .map(normalize_oid)
-            .collect();
-        let unix = fields.next().unwrap_or("").trim().parse().unwrap_or(0);
-        let local_time = rfc3339_offset(fields.next().unwrap_or("").trim());
-        let subject = fields.next().unwrap_or("").to_string();
-        if !is_oid(&oid) || parents.iter().any(|p| !is_oid(p)) {
-            return Err(Error::message(format!("log の行を読めない: {header}")));
+        if let Some(header) = token.strip_prefix('\u{1e}') {
+            commits.push(parse_log_header(header)?);
+            continue;
         }
-        let mut changes = Vec::new();
-        let mut parts = rest.trim_start_matches('\n').split_terminator('\0');
-        while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
-            let status = status.trim();
-            if status.is_empty() {
-                break;
-            }
-            changes.push((status.to_string(), path.to_string()));
-        }
-        commits.push(LoggedCommit {
-            oid,
-            parents,
-            unix,
-            local_time,
-            subject,
-            changes,
-        });
+        let status_ok = token.len() == 1 && token.as_bytes()[0].is_ascii_uppercase();
+        let (Some(commit), true) = (commits.last_mut(), status_ok) else {
+            return Err(Error::message(format!("log の行を読めない: {token}")));
+        };
+        let Some(path) = tokens.next().filter(|path| !path.is_empty()) else {
+            return Err(Error::message(format!("log の行を読めない: {token}")));
+        };
+        commit.changes.push((token.to_string(), path.to_string()));
     }
     Ok(commits)
 }
 
+/// `oid \x1f parents \x1f unix time \x1f local time \x1f subject`. Every
+/// field but the subject is written by git and checked strictly.
+fn parse_log_header(header: &str) -> Result<LoggedCommit> {
+    let unreadable = || Error::message(format!("log の行を読めない: {header}"));
+    let mut fields = header.splitn(5, '\u{1f}');
+    let (Some(oid), Some(parents), Some(unix), Some(local_time), Some(subject)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(unreadable());
+    };
+    let oid = normalize_oid(oid);
+    let parents: Vec<String> = parents.split_whitespace().map(normalize_oid).collect();
+    if !is_oid(&oid) || parents.iter().any(|p| !is_oid(p)) {
+        return Err(unreadable());
+    }
+    let unix = unix.trim();
+    if unix.is_empty() || unix.len() > 20 || !unix.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(unreadable());
+    }
+    let unix: i64 = unix.parse().map_err(|_| unreadable())?;
+    let local_time = local_time.trim();
+    if !local_time.is_ascii() {
+        return Err(unreadable());
+    }
+    Ok(LoggedCommit {
+        oid,
+        parents,
+        unix,
+        local_time: rfc3339_offset(local_time),
+        subject: subject.to_string(),
+        changes: Vec::new(),
+    })
+}
+
 /// `2026-12-02T10:15:00+0900` → `2026-12-02T10:15:00+09:00`.
 fn rfc3339_offset(text: &str) -> String {
-    let len = text.len();
-    if len >= 5 {
-        let (head, zone) = text.split_at(len - 5);
+    let Some(split) = text.len().checked_sub(5) else {
+        return text.to_string();
+    };
+    if let (Some(head), Some(zone)) = (text.get(..split), text.get(split..)) {
         let bytes = zone.as_bytes();
-        if (bytes[0] == b'+' || bytes[0] == b'-') && zone[1..].chars().all(|c| c.is_ascii_digit()) {
+        if (bytes[0] == b'+' || bytes[0] == b'-') && bytes[1..].iter().all(u8::is_ascii_digit) {
             return format!("{head}{}:{}", &zone[..3], &zone[3..]);
         }
     }
@@ -442,5 +473,43 @@ mod tests {
             "2026-12-02T08:28:21-04:30"
         );
         assert_eq!(rfc3339_offset("garbage"), "garbage");
+        // Multi-byte text must not panic (byte len - 5 inside a character).
+        assert_eq!(rfc3339_offset("ああ"), "ああ");
+        assert_eq!(rfc3339_offset("x+090あ"), "x+090あ");
+    }
+
+    #[test]
+    fn separators_in_subjects_and_paths_cannot_forge_commits() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        // The subject tries to start a new record with a multi-byte date.
+        let subject = format!("x\u{1e}{c}\u{1f}\u{1f}1\u{1f}ああ\u{1f}forged");
+        let path = format!("Assets/\u{1e}{c}\u{1f}\u{1f}1\u{1f}ああ\u{1f}p");
+        let text = format!(
+            "\u{1e}{a}\u{1f}{b}\u{1f}1796167701\u{1f}2026-12-02T08:28:21+0900\u{1f}{subject}\0\nM\0{path}\0\u{1e}{b}\u{1f}\u{1f}1796167000\u{1f}2026-12-02T08:16:40+0900\u{1f}first\0"
+        );
+        let parsed = parse_log(&text).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].oid, a);
+        assert_eq!(parsed[0].subject, subject);
+        assert_eq!(parsed[0].changes, vec![("M".to_string(), path)]);
+        assert_eq!(parsed[1].oid, b);
+        assert!(parsed[1].changes.is_empty());
+    }
+
+    #[test]
+    fn malformed_log_fields_are_errors_not_panics() {
+        let a = "a".repeat(40);
+        for bad in [
+            format!("\u{1e}{a}\u{1f}\u{1f}12x\u{1f}2026\u{1f}s\0"),
+            format!("\u{1e}{a}\u{1f}\u{1f}1\u{1f}ああ\u{1f}s\0"),
+            "\u{1e}nothex\u{1f}\u{1f}1\u{1f}2026\u{1f}s\0".to_string(),
+            format!("\u{1e}{a}\u{1f}\u{1f}1\0"),
+            format!("\u{1e}{a}\u{1f}\u{1f}1\u{1f}2026\u{1f}s\0\nM\0"),
+            "M\0path\0".to_string(),
+        ] {
+            assert!(parse_log(&bad).is_err(), "{bad:?}");
+        }
     }
 }

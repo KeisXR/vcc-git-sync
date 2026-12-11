@@ -62,29 +62,45 @@ impl Bson {
     }
 }
 
+/// How deep documents and arrays may nest. LiteDB's own documents are a few
+/// levels deep; a crafted file must not exhaust the stack.
+const MAX_DEPTH: usize = 64;
+
 /// Parse one BSON document at `start`. Returns the value and the index just past it.
 pub fn parse_document(buf: &[u8], start: usize) -> Result<(Bson, usize)> {
-    if start + 4 > buf.len() {
-        return Err(Error::message("truncated BSON document length"));
+    parse_document_within(buf, start, buf.len(), 0)
+}
+
+/// A document at `start` that must end at or before `limit` (the parent's
+/// end, or the buffer's).
+fn parse_document_within(
+    buf: &[u8],
+    start: usize,
+    limit: usize,
+    depth: usize,
+) -> Result<(Bson, usize)> {
+    if depth > MAX_DEPTH {
+        return Err(Error::message("BSON document is nested too deeply"));
     }
-    let len = i32::from_le_bytes(buf[start..start + 4].try_into().unwrap()) as usize;
-    if len < 5 || start + len > buf.len() {
-        return Err(Error::message(format!(
-            "BSON document length {len} does not fit"
-        )));
-    }
-    let end = start + len;
+    let len_end = need(buf, start, 4, limit)?;
+    let len = i32::from_le_bytes(buf[start..len_end].try_into().unwrap());
+    let end = usize::try_from(len)
+        .ok()
+        .filter(|len| *len >= 5)
+        .and_then(|len| start.checked_add(len))
+        .filter(|end| *end <= buf.len() && *end <= limit)
+        .ok_or_else(|| Error::message(format!("BSON document length {len} does not fit")))?;
     if buf[end - 1] != 0 {
         return Err(Error::message("BSON document is missing its trailing NUL"));
     }
-    let mut pos = start + 4;
+    let mut pos = len_end;
     let mut fields = Vec::new();
     while pos < end - 1 {
         let typ = buf[pos];
         pos += 1;
         let (name, next) = read_cstring(buf, pos, end - 1)?;
         pos = next;
-        let (value, next) = read_value(typ, buf, pos, end - 1)?;
+        let (value, next) = read_value(typ, buf, pos, end - 1, depth)?;
         pos = next;
         fields.push((name, value));
     }
@@ -96,7 +112,13 @@ pub fn parse_document(buf: &[u8], start: usize) -> Result<(Bson, usize)> {
     Ok((Bson::Document(fields), end))
 }
 
-fn read_value(typ: u8, buf: &[u8], pos: usize, limit: usize) -> Result<(Bson, usize)> {
+fn read_value(
+    typ: u8,
+    buf: &[u8],
+    pos: usize,
+    limit: usize,
+    depth: usize,
+) -> Result<(Bson, usize)> {
     match typ {
         0x01 => {
             let end = need(buf, pos, 8, limit)?;
@@ -107,9 +129,9 @@ fn read_value(typ: u8, buf: &[u8], pos: usize, limit: usize) -> Result<(Bson, us
             let (text, end) = read_bson_string(buf, pos, limit)?;
             Ok((Bson::String(text), end))
         }
-        0x03 => parse_document(buf, pos),
+        0x03 => parse_document_within(buf, pos, limit, depth + 1),
         0x04 => {
-            let (doc, end) = parse_document(buf, pos)?;
+            let (doc, end) = parse_document_within(buf, pos, limit, depth + 1)?;
             let items = match doc {
                 Bson::Document(fields) => fields.into_iter().map(|(_, v)| v).collect(),
                 other => vec![other],
@@ -241,5 +263,53 @@ mod tests {
         assert_eq!(doc.get("Path").and_then(Bson::as_str), Some("C:/p"));
         assert_eq!(doc.get("Type").and_then(Bson::as_i64), Some(8));
         assert_eq!(doc.get("Ok").and_then(Bson::as_bool), Some(true));
+    }
+
+    #[test]
+    fn negative_nested_length_is_an_error_not_a_panic() {
+        // Top document whose single field is a nested document with the
+        // length -6, so `start + len` would wrap to 0.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&16i32.to_le_bytes());
+        buf.push(0x03);
+        buf.push(0);
+        buf.extend_from_slice(&(-6i32).to_le_bytes());
+        buf.extend_from_slice(&[0; 6]);
+        assert!(parse_document(&buf, 0).is_err());
+        let mut top = Vec::new();
+        top.extend_from_slice(&(-1i32).to_le_bytes());
+        top.push(0);
+        assert!(parse_document(&top, 0).is_err());
+    }
+
+    #[test]
+    fn nested_document_cannot_run_past_its_parent() {
+        // Parent declares 13 bytes; the child claims 7 bytes from offset 6,
+        // ending after the parent.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&12i32.to_le_bytes());
+        buf.push(0x03);
+        buf.push(0);
+        buf.extend_from_slice(&7i32.to_le_bytes());
+        buf.extend_from_slice(&[0x0A, 0, 0, 0, 0]);
+        assert!(parse_document(&buf, 0).is_err());
+    }
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        // 10 000 nested empty documents: an error, not a stack overflow.
+        let depth = 10_000usize;
+        let mut buf = Vec::new();
+        for level in 0..depth {
+            let len = 5 + 7 * (depth - level);
+            buf.extend_from_slice(&(len as i32).to_le_bytes());
+            buf.push(0x03);
+            buf.push(0);
+        }
+        buf.extend_from_slice(&5i32.to_le_bytes());
+        buf.push(0);
+        buf.extend(std::iter::repeat_n(0u8, depth));
+        let err = parse_document(&buf, 0).unwrap_err();
+        assert!(err.to_string().contains("nested too deeply"), "{err}");
     }
 }

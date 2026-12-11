@@ -210,13 +210,11 @@ pub fn write_real_project_record(dest: &Path, host: &str) -> Result<RealProjectR
     };
     let path = real_project_record_path(dest);
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        crate::pathsafe::create_real_dir(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
     let mut text = serde_json::to_string_pretty(&record)?;
     text.push('\n');
-    fs::write(&tmp, text).map_err(|e| Error::io(&tmp, e))?;
-    fs::rename(&tmp, &path).map_err(|e| Error::io(&path, e))?;
+    crate::pathsafe::replace_file(&path, text.as_bytes())?;
     Ok(record)
 }
 
@@ -533,18 +531,26 @@ fn neutralize_copied_git(dest: &Path) -> Result<()> {
         fs::remove_file(&git).map_err(|e| Error::io(&git, e))?;
         return Ok(());
     }
-    let config = git.join("config");
-    if config.is_file() {
-        let text = fs::read_to_string(&config).map_err(|e| Error::io(&config, e))?;
-        if text.lines().any(config_line_points_outside) {
-            let mut filtered = text
-                .lines()
-                .filter(|line| !config_line_points_outside(line))
-                .collect::<Vec<_>>()
-                .join("\n");
-            filtered.push('\n');
-            fs::write(&config, filtered).map_err(|e| Error::io(&config, e))?;
-        }
+    // A `commondir` makes this a linked worktree of another repository
+    // (possibly the original project); alternates borrow its objects.
+    for rel in [
+        "commondir",
+        "config.worktree",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+        "info/attributes",
+    ] {
+        remove_copied_file(&git.join(rel))?;
+    }
+    // Engine state that belongs to the source folder, not to the copy: the
+    // onboarding journal (its remote would be contacted), the in-place
+    // start record, and the install id (the copy is another clone).
+    for rel in [
+        "vcc-git-sync/onboard.json",
+        "vcc-git-sync/real-project.json",
+        "vcc-git-sync-install-id",
+    ] {
+        remove_copied_file(&git.join(rel))?;
     }
     // Copied hooks can contain absolute paths back to the original project.
     // Move them aside instead of pointing core.hooksPath at a `\\?\` directory:
@@ -552,6 +558,136 @@ fn neutralize_copied_git(dest: &Path) -> Result<()> {
     // own hooks into it. Lock pushes also pass --no-verify. A later
     // `git lfs install --local` (init) writes fresh hooks into `.git/hooks`.
     relocate_copied_hooks(&git)?;
+    rebuild_copied_config(&git)?;
+    Ok(())
+}
+
+fn remove_copied_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            fs::remove_dir_all(path).map_err(|e| Error::io(path, e))
+        }
+        Ok(_) => fs::remove_file(path).map_err(|e| Error::io(path, e)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(Error::io(path, err)),
+    }
+}
+
+/// Settings of a copied `.git/config` that are kept. Everything else is
+/// dropped: a config from someone else's folder can name programs (hooks
+/// path, filters, credential helpers, ssh command, fsmonitor, diff and merge
+/// drivers), include other files, or send pushes elsewhere (`pushurl`,
+/// `insteadOf`, `lfs.url`), and line-by-line filtering cannot tell all of
+/// those apart. The engine's own LFS filter settings are written again by
+/// `git lfs install --local`.
+fn kept_config_key(key: &str) -> bool {
+    matches!(
+        key,
+        "core.repositoryformatversion"
+            | "core.filemode"
+            | "core.bare"
+            | "core.ignorecase"
+            | "core.precomposeunicode"
+            | "core.logallrefupdates"
+            | "core.autocrlf"
+            | "core.longpaths"
+            | "core.symlinks"
+            | "extensions.objectformat"
+            | "extensions.compatobjectformat"
+            | "extensions.refstorage"
+            | "remote.origin.url"
+            | "remote.origin.fetch"
+            | "branch.main.remote"
+            | "branch.main.merge"
+            | "lfs.repositoryformatversion"
+    )
+}
+
+/// Replace the copied `.git/config` with only the [`kept_config_key`]
+/// settings. Git reads the file (`--list -z`, includes not followed), so
+/// unusual spellings parse exactly as git would parse them.
+fn rebuild_copied_config(git: &Path) -> Result<()> {
+    let config = git.join("config");
+    let meta = match fs::symlink_metadata(&config) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(Error::io(&config, err)),
+    };
+    if !meta.is_file() {
+        remove_copied_file(&config)?;
+        return Ok(());
+    }
+    let config_arg = git_posix_path(&config)?;
+    let mut cmd = crate::process::command("git");
+    crate::git_ops::harden_git(&mut cmd, true);
+    // Run outside the copied `.git` directory: Git performs repository
+    // discovery on `cwd` before `git config --no-includes --file` runs,
+    // which would parse the untrusted `.git/config` early (failing on
+    // nonexistent `core.worktree` paths and following `[include]`).
+    let output = cmd
+        .current_dir(std::env::temp_dir())
+        .args([
+            "config",
+            "--no-includes",
+            "--file",
+            &config_arg,
+            "--list",
+            "-z",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::io(&config, e))?;
+    if !output.status.success() {
+        return Err(Error::safety(format!(
+            "コピーした .git/config を読めないので、コピーを使いません: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut had_lfs = false;
+    let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for entry in text.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        if key.starts_with("filter.lfs.") {
+            had_lfs = true;
+        }
+        if !kept_config_key(key) || value.contains(['\n', '\r', '\0']) {
+            continue;
+        }
+        if key == "core.bare" && value != "false" {
+            continue;
+        }
+        let Some((section, name)) = key.rsplit_once('.') else {
+            continue;
+        };
+        let header = match section.split_once('.') {
+            Some((head, sub)) => format!("[{head} \"{sub}\"]"),
+            None => format!("[{section}]"),
+        };
+        let line = (name.to_string(), value.to_string());
+        match sections.iter_mut().find(|(h, _)| *h == header) {
+            Some((_, lines)) => lines.push(line),
+            None => sections.push((header, vec![line])),
+        }
+    }
+    let mut out = String::new();
+    for (header, lines) in &sections {
+        out.push_str(header);
+        out.push('\n');
+        for (name, value) in lines {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            out.push_str(&format!("\t{name} = \"{escaped}\"\n"));
+        }
+    }
+    let tmp = git.join("config.vcc-git-sync-rebuilt");
+    remove_copied_file(&tmp)?;
+    fs::write(&tmp, out).map_err(|e| Error::io(&tmp, e))?;
+    fs::rename(&tmp, &config).map_err(|e| Error::io(&config, e))?;
+    if had_lfs {
+        if let Some(dest) = git.parent() {
+            crate::git_ops::install_lfs_local(dest)?;
+        }
+    }
     Ok(())
 }
 

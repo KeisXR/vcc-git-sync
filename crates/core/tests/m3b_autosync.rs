@@ -945,6 +945,30 @@ fn settings_round_trip_and_defaults() {
 }
 
 #[test]
+fn huge_timing_settings_are_clamped_and_do_not_overflow_instant() {
+    let tmp = Temp::new();
+    let config = tmp.path.join("config.toml");
+    fs::write(
+        tmp.path.join("settings.json"),
+        r#"{"debounce_seconds":18446744073709551615,"pull_interval_seconds":18446744073709551615,"retry_seconds":18446744073709551615}"#,
+    )
+    .unwrap();
+    let settings = AutoSettings::load(&config);
+    let week = Duration::from_secs(7 * 24 * 60 * 60);
+    assert_eq!(settings.pull_interval(), week);
+    assert_eq!(settings.retry(), week);
+    assert_eq!(settings.debounce(), week);
+    let now = Instant::now();
+    let _ = now + settings.pull_interval();
+    let _ = now + settings.retry();
+    let zero = AutoSettings {
+        pull_interval_seconds: 0,
+        ..AutoSettings::default()
+    };
+    assert_eq!(zero.pull_interval(), Duration::from_secs(1));
+}
+
+#[test]
 fn offline_pull_that_commits_local_edit_reports_kept_for_sending() {
     let w = World::new();
     let t0 = Instant::now();

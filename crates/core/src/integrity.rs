@@ -501,21 +501,11 @@ fn collect_rel(root: &Path, dir: &Path, out: &mut Vec<String>, depth: u32) -> Re
 }
 
 fn parse_pending_paths(stdout: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in stdout.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let path = line[3..].trim();
-        let path = path.strip_prefix('"').unwrap_or(path).trim_end_matches('"');
-        if let Some((left, right)) = path.split_once(" -> ") {
-            paths.push(right.to_string());
-            paths.push(left.to_string());
-        } else if !path.is_empty() {
-            paths.push(path.to_string());
-        }
-    }
-    paths
+    stdout
+        .lines()
+        .flat_map(crate::git_ops::porcelain_paths)
+        .filter(|path| !path.is_empty())
+        .collect()
 }
 
 pub fn ignored_paths(repo: &Repo) -> Result<Vec<String>> {
@@ -533,8 +523,8 @@ pub fn ignored_paths(repo: &Repo) -> Result<Vec<String>> {
     }
     let mut paths = Vec::new();
     for line in out.stdout.lines() {
-        if let Some(rest) = line.strip_prefix("!! ") {
-            paths.push(rest.trim().trim_matches('"').to_string());
+        if line.starts_with("!! ") {
+            paths.extend(crate::git_ops::porcelain_paths(line));
         }
     }
     paths.sort();

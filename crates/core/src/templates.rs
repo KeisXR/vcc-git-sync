@@ -41,10 +41,13 @@ pub fn install_templates(project: &Path) -> Result<()> {
 /// are already in HEAD when the only difference is the newline style.
 pub fn ensure_manifest_eol(project: &Path) -> Result<()> {
     let path = project.join(".gitattributes");
-    if !path.is_file() {
+    if !regular_file(&path)? {
         return Ok(());
     }
-    let mut text = fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+    // Bytes: a file that is not UTF-8 (written by another PC or tool) is
+    // kept as it is, and only ASCII lines are appended.
+    let mut bytes = fs::read(&path).map_err(|e| Error::io(&path, e))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let mut changed = false;
     for line in MANIFEST_EOL_LINES {
         // Compare without a leading BOM (git skips it too), but keep it in
@@ -55,25 +58,49 @@ pub fn ensure_manifest_eol(project: &Path) -> Result<()> {
         {
             continue;
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
         }
-        text.push_str(line);
-        text.push('\n');
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
         changed = true;
     }
     if changed {
-        fs::write(&path, text).map_err(|e| Error::io(&path, e))?;
+        crate::pathsafe::replace_file(&path, &bytes)?;
     }
     Ok(())
+}
+
+/// `true` for a regular file, `false` when nothing is there. A symlink (or
+/// anything else) is refused before it is read or written: following it
+/// would read or rewrite a file outside the project.
+fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::safety(format!(
+            "{} is a symlink; refusing to read or rewrite it (シンボリックリンクは同期しない)",
+            path.display()
+        ))),
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(Error::safety(format!(
+            "{} is not a regular file; refusing to rewrite it",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(Error::io(path, err)),
+    }
 }
 
 /// How many manifest `eol=lf` lines [`ensure_manifest_eol`] would append to
 /// an existing `.gitattributes` (0 when it has them all or there is none).
 pub fn manifest_eol_missing(project: &Path) -> usize {
-    let Ok(text) = fs::read_to_string(project.join(".gitattributes")) else {
+    let path = project.join(".gitattributes");
+    if !matches!(regular_file(&path), Ok(true)) {
+        return 0;
+    }
+    let Ok(bytes) = fs::read(&path) else {
         return 0;
     };
+    let text = String::from_utf8_lossy(&bytes);
     MANIFEST_EOL_LINES
         .iter()
         .filter(|line| {
@@ -102,20 +129,26 @@ pub struct PackageSyncPlan {
 /// Replace the managed block. The default ignores package directories.
 pub fn sync_managed_block(project: &Path, plan: &PackageSyncPlan) -> Result<()> {
     let path = project.join(".gitignore");
-    if !path.is_file() {
-        fs::write(&path, GITIGNORE).map_err(|e| Error::io(&path, e))?;
-    }
-    let mut text = fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
     let block = render_managed_block(plan);
-    if let Some(rewritten) = replace_managed_block(&text, &block) {
-        text = rewritten;
+    // Bytes: the block is replaced or appended without touching the rest,
+    // even when the file is not UTF-8.
+    let (mut bytes, existed) = if regular_file(&path)? {
+        (fs::read(&path).map_err(|e| Error::io(&path, e))?, true)
     } else {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        (GITIGNORE.as_bytes().to_vec(), false)
+    };
+    if let Some(rewritten) = replace_managed_block_bytes(&bytes, &block) {
+        if existed && rewritten == bytes {
+            return Ok(());
         }
-        text.push_str(&block);
+        bytes = rewritten;
+    } else {
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(block.as_bytes());
     }
-    fs::write(&path, text).map_err(|e| Error::io(&path, e))
+    crate::pathsafe::replace_file(&path, &bytes)
 }
 
 /// The `.gitignore` the first commit would get, for a read-only preview.
@@ -162,6 +195,26 @@ pub fn render_managed_block(plan: &PackageSyncPlan) -> String {
     body.push_str(MANAGED_END);
     body.push('\n');
     body
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// [`replace_managed_block`] on bytes.
+fn replace_managed_block_bytes(bytes: &[u8], block: &str) -> Option<Vec<u8>> {
+    let start = find_bytes(bytes, MANAGED_START.as_bytes())?;
+    let end_rel = find_bytes(&bytes[start..], MANAGED_END.as_bytes())?;
+    let end = start + end_rel + MANAGED_END.len();
+    let mut out = Vec::with_capacity(bytes.len() + block.len());
+    out.extend_from_slice(&bytes[..start]);
+    out.extend_from_slice(block.trim_end_matches('\n').as_bytes());
+    out.extend_from_slice(&bytes[end..]);
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    Some(out)
 }
 
 fn replace_managed_block(text: &str, block: &str) -> Option<String> {
@@ -498,14 +551,20 @@ pub fn apply_gitattributes_choices(
 }
 
 fn rewrite_with(path: &Path, base: &str, apply: impl Fn(&str) -> Option<String>) -> Result<bool> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => base.to_string(),
-        Err(err) => return Err(Error::io(path, err)),
+    let text = if regular_file(path)? {
+        let bytes = fs::read(path).map_err(|e| Error::io(path, e))?;
+        String::from_utf8(bytes).map_err(|_| {
+            Error::message(format!(
+                "{} が UTF-8 ではないので、選んだ規則を書き足せません。UTF-8 で保存し直してください",
+                path.display()
+            ))
+        })?
+    } else {
+        base.to_string()
     };
     match apply(&text) {
         Some(next) => {
-            fs::write(path, next).map_err(|e| Error::io(path, e))?;
+            crate::pathsafe::replace_file(path, next.as_bytes())?;
             Ok(true)
         }
         None => Ok(false),
@@ -544,7 +603,7 @@ pub fn add_onboard_ignore(project: &Path, paths: &[String]) -> Result<bool> {
 }
 
 fn write_if_absent(path: &Path, contents: &str) -> Result<()> {
-    if path.exists() {
+    if fs::symlink_metadata(path).is_ok() {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -558,6 +617,80 @@ fn write_if_absent(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_project(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vcc-git-sync-templates-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plan() -> PackageSyncPlan {
+        PackageSyncPlan {
+            track_contents: false,
+            track_dirs: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignore_and_attribute_files_are_not_written_through_symlinks() {
+        let dir = temp_project("symlink");
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, "keep\n").unwrap();
+        let project = dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".gitignore")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".gitattributes")).unwrap();
+        let err = sync_managed_block(&project, &plan()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let err = ensure_manifest_eol(&project).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(add_onboard_ignore(&project, &["Assets/x/".to_string()]).is_err());
+        assert!(append_gitattributes_template(&project).is_err());
+        install_templates(&project).unwrap();
+        assert_eq!(manifest_eol_missing(&project), 0);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep\n");
+        // A dangling link is not followed to create its target either.
+        let dangling = dir.join("dangling");
+        fs::create_dir_all(&dangling).unwrap();
+        let target = dir.join("created-through-link");
+        std::os::unix::fs::symlink(&target, dangling.join(".gitignore")).unwrap();
+        install_templates(&dangling).unwrap();
+        assert!(sync_managed_block(&dangling, &plan()).is_err());
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_that_are_not_utf8_are_kept_and_still_get_the_managed_lines() {
+        let dir = temp_project("latin1");
+        let mut ignore = b"caf\xe9.txt\n".to_vec();
+        ignore.extend_from_slice(render_managed_block(&plan()).as_bytes());
+        ignore.extend_from_slice(b"tail\xff\n");
+        fs::write(dir.join(".gitignore"), &ignore).unwrap();
+        fs::write(dir.join(".gitattributes"), b"caf\xe9 -text\n").unwrap();
+        let tracked = PackageSyncPlan {
+            track_contents: false,
+            track_dirs: vec!["com.local.tools".to_string()],
+        };
+        sync_managed_block(&dir, &tracked).unwrap();
+        ensure_manifest_eol(&dir).unwrap();
+        let ignore = fs::read(dir.join(".gitignore")).unwrap();
+        assert!(ignore.starts_with(b"caf\xe9.txt\n"));
+        assert!(ignore.ends_with(b"tail\xff\n"));
+        assert!(find_bytes(&ignore, b"!/Packages/com.local.tools/").is_some());
+        let attrs = fs::read(dir.join(".gitattributes")).unwrap();
+        assert!(attrs.starts_with(b"caf\xe9 -text\n"));
+        assert!(find_bytes(&attrs, b"/Packages/manifest.json text eol=lf\n").is_some());
+        assert_eq!(manifest_eol_missing(&dir), 0);
+        let err = add_onboard_ignore(&dir, &["Assets/x/".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn empty_block_matches_the_embedded_template() {

@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
-/// `m_EditorVersion` from `ProjectSettings/ProjectVersion.txt`.
+/// `m_EditorVersion` from `ProjectSettings/ProjectVersion.txt`, only when
+/// it is a Unity version ([`unity_version_ok`]). The file is synced from the
+/// server, and the value becomes a folder name under the editors folder.
 pub fn project_unity_version(project: &Path) -> Option<String> {
     let text =
         fs::read_to_string(project.join("ProjectSettings").join("ProjectVersion.txt")).ok()?;
@@ -31,7 +33,47 @@ pub fn project_unity_version(project: &Path) -> Option<String> {
         .lines()
         .find_map(|line| line.trim().strip_prefix("m_EditorVersion:"))
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+        .filter(|value| unity_version_ok(value))
+}
+
+/// A Unity version as Unity Hub names its folders: `2022.3.22f1`,
+/// `6000.0.23f1`, `2019.4.31f1c1` (China), `2023.1.0a12`, `5.6.7p4`, with an
+/// optional `-suffix` of letters, digits and dots. Never a path: no
+/// separator, drive, `..` component or anything else that `join` would
+/// treat as more than one folder name.
+pub fn unity_version_ok(text: &str) -> bool {
+    fn digits(text: &str, min: usize, max: usize) -> Option<&str> {
+        let end = text
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len());
+        (min..=max).contains(&end).then(|| &text[end..])
+    }
+    let (core, suffix) = match text.split_once('-') {
+        Some((core, suffix)) => (core, Some(suffix)),
+        None => (text, None),
+    };
+    if let Some(suffix) = suffix {
+        if suffix.is_empty()
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.')
+        {
+            return false;
+        }
+    }
+    let parsed = (|| {
+        let rest = digits(core, 1, 4)?.strip_prefix('.')?;
+        let rest = digits(rest, 1, 2)?.strip_prefix('.')?;
+        let rest = digits(rest, 1, 3)?;
+        let rest = rest.strip_prefix(['a', 'b', 'f', 'p', 'c', 'x'])?;
+        let rest = digits(rest, 1, 3)?;
+        // The China builds add `c1` after the release number.
+        match rest.strip_prefix('c') {
+            Some(china) => digits(china, 1, 3),
+            None => Some(rest),
+        }
+    })();
+    parsed == Some("")
 }
 
 /// The Unity Hub editors folder that Hub uses when nothing else is set.
@@ -244,5 +286,56 @@ mod tests {
             .to_string();
         assert!(err.contains("ProjectVersion.txt"), "{err}");
         assert_eq!(project_unity_version(&project), None);
+    }
+
+    #[test]
+    fn only_unity_version_tokens_are_used_as_folder_names() {
+        for good in [
+            "2022.3.22f1",
+            "6000.0.23f1",
+            "2019.4.31f1c1",
+            "2023.1.0a12",
+            "2022.2.0b8",
+            "5.6.7p4",
+            "2021.3.8f1-dots.1",
+        ] {
+            assert!(unity_version_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "..",
+            "../../x",
+            "/abs/path",
+            "C:\\Unity",
+            "\\\\host\\share\\u",
+            "2022.3.22f1/../../x",
+            "2022.3.22f1\\..",
+            "2022.3",
+            "2022.3.22",
+            "2022.3.22f",
+            "2022.3.22q1",
+            "20222.3.22f1",
+            "2022.3.22f1-",
+            "2022.3.22f1-a/b",
+            "2022.3.22f1 x",
+        ] {
+            assert!(!unity_version_ok(bad), "{bad}");
+        }
+        // A path in ProjectVersion.txt reads as "no version", so nothing
+        // outside the editors folder is looked at or started.
+        let tmp = Dir::new("pathversion");
+        let outside = tmp.0.join("outside");
+        touch(&outside.join("Editor").join("Unity"));
+        touch(&outside.join("Editor").join("Unity.exe"));
+        let root = tmp.0.join("Hub").join("Editor");
+        fs::create_dir_all(&root).unwrap();
+        for version in [outside.display().to_string(), "../../outside".to_string()] {
+            let project = project(&tmp.0, &version);
+            assert_eq!(project_unity_version(&project), None);
+            let err = find_editor(&project, &root.display().to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("ProjectVersion.txt"), "{err}");
+        }
     }
 }

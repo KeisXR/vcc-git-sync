@@ -189,12 +189,10 @@ fn write_journal(project: &Path, journal: &mut Journal) -> Result<()> {
     journal.updated_at = now_rfc3339();
     let path = journal_path(project);
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        crate::pathsafe::create_real_dir(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(journal)?;
-    fs::write(&tmp, bytes).map_err(|e| Error::io(&tmp, e))?;
-    fs::rename(&tmp, &path).map_err(|e| Error::io(&path, e))
+    crate::pathsafe::replace_file(&path, &bytes)
 }
 
 /// One ignored path for the confirmation screen.
@@ -1644,21 +1642,13 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
 /// Git without the caller's `GIT_*` environment and without prompts.
 fn plain_git(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<std::process::Output> {
     let mut cmd = crate::process::command("git");
+    crate::git_ops::harden_git(&mut cmd, true);
     cmd.current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "Never")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_CONFIG_COUNT")
         .args([
             "-c",
             "core.quotepath=false",
             "-c",
             "core.precomposeunicode=true",
-            "-c",
-            "core.fsmonitor=false",
         ])
         .args(args)
         .stdout(Stdio::piped())
@@ -1675,7 +1665,18 @@ fn plain_git(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<std::pro
             let _ = pipe.write_all(&data);
         });
     }
-    child.wait_with_output().map_err(|e| Error::io(cwd, e))
+    // Local, read-only commands; a generous bound for very large projects.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+    crate::process::wait_with_stop(child, std::time::Duration::from_millis(50), &mut || {
+        std::time::Instant::now() >= deadline
+    })
+    .map_err(|e| Error::io(cwd, e))?
+    .ok_or_else(|| {
+        Error::message(format!(
+            "git {} が 30 分たっても終わらないので止めました",
+            args.first().copied().unwrap_or("")
+        ))
+    })
 }
 
 /// Test hook: stop after a step as if the app had been killed there.
@@ -2022,17 +2023,25 @@ fn run_steps(
                 created_at: now_rfc3339(),
             };
             let path = project.join(PROJECT_FILE);
-            if path.exists() {
+            if fs::symlink_metadata(&path).is_ok() {
                 return Err(Error::message(
                     ".vcc-git-sync/project.json が読めません。中身を確認してください（上書きしません）。",
                 ));
             }
             if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+                // `.vcc-git-sync` may come with the folder: never write
+                // through a symlink there.
+                crate::pathsafe::create_real_dir(dir)?;
             }
             let mut text = serde_json::to_string(&marker)?;
             text.push('\n');
-            fs::write(&path, text).map_err(|e| Error::io(&path, e))?;
+            // `create_new`: fails on anything already there, links included.
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| Error::io(&path, e))?;
             if !journal.created.iter().any(|item| item == PROJECT_FILE) {
                 journal.created.push(PROJECT_FILE.to_string());
             }
@@ -2244,14 +2253,29 @@ fn release_if_ours(git: &Repo, remote: &str, id: &crate::git_ops::LockIdentity) 
     }
 }
 
+/// [`abandon_with_server`] without a configured server.
+pub fn abandon(project: &Path) -> Result<OnboardReport> {
+    abandon_with_server(project, None)
+}
+
 /// "取り込みをやめる": keep every file and the server repository, release a
 /// lock only if this PC still owns it, and remember the stop.
-pub fn abandon(project: &Path) -> Result<OnboardReport> {
+///
+/// The journal's remote is read from the folder, so it is contacted (to
+/// release the lock) only when it is on `server`, the configured server
+/// (same `scheme://host[:port]`), or, without a configured server, when it
+/// is a local folder (the CLI's `--local-server`). Otherwise the lock is
+/// left for the server to expire.
+pub fn abandon_with_server(project: &Path, server: Option<&str>) -> Result<OnboardReport> {
     let mut journal = read_journal(project)
         .filter(Journal::pending)
         .ok_or_else(|| Error::message("途中の取り込みはありません"))?;
+    let trusted_remote = journal
+        .remote
+        .clone()
+        .filter(|remote| journal_remote_ok(remote, server));
     if journal.lock_held {
-        if let (Some(remote), Ok(git)) = (journal.remote.clone(), Repo::open(project)) {
+        if let (Some(remote), Ok(git)) = (trusted_remote, Repo::open(project)) {
             if let Ok(id) = identity_for(project, None, None) {
                 release_if_ours(&git, &remote, &id);
                 if !git.lock_owned_by(&id.owner).unwrap_or(true) {
@@ -2271,6 +2295,19 @@ pub fn abandon(project: &Path) -> Result<OnboardReport> {
     report.remote = journal.remote.clone();
     report.project_id = journal.project_id.clone();
     Ok(report)
+}
+
+/// See [`abandon_with_server`].
+fn journal_remote_ok(remote: &str, server: Option<&str>) -> bool {
+    match server {
+        Some(server) => crate::forgejo::clone_url_on_site(remote, server).is_ok(),
+        None => {
+            let lower = remote.to_ascii_lowercase();
+            let local_path =
+                !lower.contains("://") && !lower.contains("::") && Path::new(remote).is_absolute();
+            !remote.starts_with('-') && (local_path || lower.starts_with("file://"))
+        }
+    }
 }
 
 /// Copy a real ALCOM project into `dest` for onboarding (the original is only
@@ -2639,6 +2676,32 @@ pub fn list_server_projects(api: &dyn ServerApi, local: &[LocalProject]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_journal_remote_is_contacted_only_on_the_configured_server() {
+        let server = Some("https://forgejo.example.test/");
+        assert!(journal_remote_ok(
+            "https://forgejo.example.test/alice/MyWorld.git",
+            server
+        ));
+        for bad in [
+            "https://evil.example.test/alice/MyWorld.git",
+            "http://forgejo.example.test/alice/MyWorld.git",
+            "ssh://git@forgejo.example.test/alice/MyWorld.git",
+            "file:///tmp/remote.git",
+            "/tmp/remote.git",
+        ] {
+            assert!(!journal_remote_ok(bad, server), "{bad}");
+        }
+        // Without a configured server only a local folder (`--local-server`).
+        assert!(journal_remote_ok("file:///tmp/remote.git", None));
+        assert!(!journal_remote_ok(
+            "https://evil.example.test/alice/MyWorld.git",
+            None
+        ));
+        assert!(!journal_remote_ok("ext::sh -c x", None));
+        assert!(!journal_remote_ok("relative/remote.git", None));
+    }
 
     #[test]
     fn marker_needs_v1_and_a_uuid() {

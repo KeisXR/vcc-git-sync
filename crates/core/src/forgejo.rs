@@ -960,6 +960,34 @@ impl From<ApiRepo> for ServerRepo {
     }
 }
 
+impl ForgejoClient {
+    /// A repository from the server's reply, refused when its `clone_url`
+    /// is not on this server: it becomes `origin` and is cloned, pushed to
+    /// and fetched from, so a server must not be able to point it at another
+    /// host, port or scheme (`ssh://`, `file://`, a local path).
+    fn checked_repo(&self, repo: ApiRepo) -> Result<ServerRepo> {
+        clone_url_on_site(&repo.clone_url, &self.base)?;
+        Ok(repo.into())
+    }
+}
+
+/// `Ok` when `clone_url` is an `http`/`https` URL on the same
+/// `scheme://host[:port]` as `server` ([`site_key`]), whatever the token.
+pub fn clone_url_on_site(clone_url: &str, server: &str) -> Result<()> {
+    let site = site_key(clone_url).filter(|_| {
+        let lower = clone_url.trim_start().to_ascii_lowercase();
+        lower.starts_with("https://") || lower.starts_with("http://")
+    });
+    if site.is_some() && site == site_key(server) {
+        return Ok(());
+    }
+    Err(Error::safety(format!(
+        "サーバーが返した clone の URL（{}）が、設定したサーバー（{}）と scheme・ホスト・ポートのどれかで違うので使いません。サーバーの FORGEJO_ROOT_URL（ROOT_URL）が、アプリに入れた URL と同じか確かめてください",
+        crate::redact::redact(clone_url),
+        server
+    )))
+}
+
 impl ServerApi for ForgejoClient {
     /// `GET /user` needs `read:user`. A token with only `write:repository`
     /// is refused there (Forgejo 15.0.11), so the user name the credential
@@ -998,7 +1026,9 @@ impl ServerApi for ForgejoClient {
                 .get_json("リポジトリの一覧", &path)?
                 .unwrap_or_default();
             let done = found.data.len() < PAGE;
-            out.extend(found.data.into_iter().map(ServerRepo::from));
+            for repo in found.data {
+                out.push(self.checked_repo(repo)?);
+            }
             if done {
                 break;
             }
@@ -1020,7 +1050,7 @@ impl ServerApi for ForgejoClient {
         }
         let repo: ApiRepo = serde_json::from_slice(&reply.body)
             .map_err(|err| Error::message(format!("リポジトリの確認: 応答を読めません: {err}")))?;
-        Ok(Some(repo.into()))
+        Ok(Some(self.checked_repo(repo)?))
     }
 
     fn project_file(&self, repo: &ServerRepo) -> Result<Option<Vec<u8>>> {
@@ -1086,7 +1116,7 @@ impl ServerApi for ForgejoClient {
                 let repo: ApiRepo = serde_json::from_slice(&reply.body).map_err(|err| {
                     Error::message(format!("リポジトリの作成: 応答を読めません: {err}"))
                 })?;
-                Ok(CreateOutcome::Created(repo.into()))
+                Ok(CreateOutcome::Created(self.checked_repo(repo)?))
             }
             409 => Ok(CreateOutcome::Exists),
             _ => Err(self.failure("リポジトリの作成", &reply)),
@@ -1825,17 +1855,64 @@ mod tests {
     const REPO: &str = r#"{"id":7,"name":"avatar","owner":{"login":"alice"},"clone_url":"https://h/alice/avatar.git","default_branch":"main","empty":false,"private":true,"updated_at":"t","size":3}"#;
 
     #[test]
+    fn a_clone_url_off_the_server_is_refused_without_a_token_too() {
+        let base = "http://192.168.1.20:3000/";
+        for good in [
+            "http://192.168.1.20:3000/alice/avatar.git",
+            "HTTP://192.168.1.20:3000/alice/avatar.git",
+        ] {
+            assert!(clone_url_on_site(good, base).is_ok(), "{good}");
+        }
+        for bad in [
+            "ssh://git@192.168.1.20:3000/alice/avatar.git",
+            "file:///tmp/avatar.git",
+            "/tmp/avatar.git",
+            "C:/repos/avatar.git",
+            "\\\\192.168.1.20\\share\\avatar.git",
+            "ext::sh -c touch% /tmp/x",
+            "http://192.168.1.21:3000/alice/avatar.git",
+            "http://192.168.1.20/alice/avatar.git",
+            "https://192.168.1.20:3000/alice/avatar.git",
+            "http://u:p@192.168.1.20:3000/alice/avatar.git",
+            "",
+        ] {
+            assert!(clone_url_on_site(bad, base).is_err(), "{bad}");
+        }
+        // Through the client: get_repo, list_repos and create_repo all refuse.
+        let (base, _log) = serve_with_location(|line, _base| {
+            let repo = REPO.replace("https://h/", "ssh://git@elsewhere.invalid/");
+            let (status, text) = if line.starts_with("GET /api/v1/repos/search") {
+                ("200 OK", format!(r#"{{"ok":true,"data":[{repo}]}}"#))
+            } else if line.starts_with("GET /api/v1/repos/alice/avatar ") {
+                ("200 OK", repo)
+            } else if line.starts_with("POST /api/v1/user/repos") {
+                ("201 Created", repo)
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+            (status, None, text)
+        });
+        let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
+        let err = client.get_repo("alice", "avatar").unwrap_err().to_string();
+        assert!(err.contains("ROOT_URL"), "{err}");
+        assert!(client.list_repos().is_err());
+        assert!(client.create_repo("avatar").is_err());
+    }
+
+    #[test]
     fn a_repository_scope_token_falls_back_and_cannot_create() {
-        let (base, log) = serve(|line| {
-            if line.starts_with("GET /api/v1/user ") {
+        // The clone URL is on the server the client was given.
+        let (base, log) = serve_with_location(|line, base| {
+            let repo = REPO.replace("https://h/", base);
+            let (status, text) = if line.starts_with("GET /api/v1/user ") {
                 (
                     "403 Forbidden",
                     r#"{"message":"token does not have at least one of required scope(s): [read:user]"}"#.to_string(),
                 )
             } else if line.starts_with("GET /api/v1/repos/search") {
-                ("200 OK", format!(r#"{{"ok":true,"data":[{REPO}]}}"#))
+                ("200 OK", format!(r#"{{"ok":true,"data":[{repo}]}}"#))
             } else if line.starts_with("GET /api/v1/repos/alice/avatar ") {
-                ("200 OK", REPO.to_string())
+                ("200 OK", repo)
             } else if line.starts_with("POST /api/v1/user/repos") {
                 (
                     "403 Forbidden",
@@ -1843,7 +1920,8 @@ mod tests {
                 )
             } else {
                 ("404 Not Found", "{}".to_string())
-            }
+            };
+            (status, None, text)
         });
         let client = ForgejoClient::new(&base, Secret::new("alice", "tok-SECRET-123")).unwrap();
         assert!(!client.cannot_create());
@@ -1851,7 +1929,7 @@ mod tests {
         assert!(client.cannot_create());
         let repos = client.list_repos().unwrap();
         assert_eq!(repos.len(), 1);
-        assert_eq!(repos[0].clone_url, "https://h/alice/avatar.git");
+        assert_eq!(repos[0].clone_url, format!("{base}alice/avatar.git"));
         assert_eq!(client.get_repo("alice", "avatar").unwrap().unwrap().id, 7);
         assert!(client.get_repo("alice", "missing").unwrap().is_none());
         assert!(client.get_repo("alice", "../x").unwrap().is_none());

@@ -9,6 +9,7 @@
 //! produces `d://...`. Both forms are reduced here before any comparison.
 //! Git receives `C:/...` (or `//server/share/...`) with the original casing.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use unicode_normalization::UnicodeNormalization;
@@ -183,7 +184,11 @@ fn strip_verbatim(slash_form: &str) -> String {
     let Some(rest) = slash_form.strip_prefix("//?/") else {
         return slash_form.to_string();
     };
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc/") {
+    // `get`: byte 4 may fall inside a multi-byte character (`//?/abあ`).
+    if rest
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("unc/"))
+    {
         format!("//{}", &rest[4..])
     } else {
         rest.to_string()
@@ -282,9 +287,104 @@ fn keys_overlap(a: &[String], b: &[String]) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
+/// Create `dir` (and its parents) unless it exists, refusing a symlink at
+/// `dir` itself: files written into it would land wherever it points.
+pub(crate) fn create_real_dir(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::safety(format!(
+            "{} is a symlink; refusing to write into it (シンボリックリンクは同期しない)",
+            dir.display()
+        ))),
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(Error::safety(format!(
+            "{} is not a folder; refusing to write into it",
+            dir.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))
+        }
+        Err(err) => Err(Error::io(dir, err)),
+    }
+}
+
+/// Write `contents` to a new file next to `path` and rename it over
+/// `path`. The rename replaces the directory entry itself, so a symlink
+/// planted at `path` after the check is replaced, never followed.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::message(format!("{} has no file name", path.display())))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.vcc-git-sync-{}.tmp",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Error::io(&tmp, e))?;
+        file.write_all(contents).map_err(|e| Error::io(&tmp, e))?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| Error::io(path, e))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_never_follow_a_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "vcc-git-sync-pathsafe-links-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("victim.txt");
+        fs::write(&target, "keep").unwrap();
+        // A symlinked folder (e.g. `.vcc-git-sync` -> elsewhere) is refused.
+        let linked_dir = dir.join(".vcc-git-sync");
+        std::os::unix::fs::symlink(&outside, &linked_dir).unwrap();
+        let err = create_real_dir(&linked_dir).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // A symlinked file is replaced, its target untouched.
+        let link = dir.join("onboard.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        replace_file(&link, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "new");
+        // A planted fixed-name temp file does not matter any more.
+        std::os::unix::fs::symlink(&target, dir.join("onboard.json.tmp")).unwrap();
+        replace_file(&link, b"again").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        create_real_dir(&dir.join("fresh").join("nested")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verbatim_prefix_with_multibyte_text_does_not_panic() {
+        assert_eq!(strip_verbatim("//?/abあ"), "abあ");
+        assert_eq!(strip_verbatim("//?/あ"), "あ");
+        assert_eq!(strip_verbatim("//?/UNC/host/share"), "//host/share");
+        assert_eq!(strip_verbatim("//?/C:/x"), "C:/x");
+        let _ = same_path(Path::new("\\\\?\\abあ"), Path::new("//?/abあ"));
+        let _ = same_path(Path::new("//?/abあ"), Path::new("/x"));
+    }
 
     #[test]
     fn overlap_rules() {
