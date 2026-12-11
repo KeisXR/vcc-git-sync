@@ -617,18 +617,20 @@ fn rebuild_copied_config(git: &Path) -> Result<()> {
         remove_copied_file(&config)?;
         return Ok(());
     }
-    let config_arg = config
-        .to_str()
-        .ok_or_else(|| Error::message("コピーした .git/config のパスを文字列にできません"))?;
+    let config_arg = git_posix_path(&config)?;
     let mut cmd = crate::process::command("git");
     crate::git_ops::harden_git(&mut cmd, true);
+    // Run outside the copied `.git` directory: Git performs repository
+    // discovery on `cwd` before `git config --no-includes --file` runs,
+    // which would parse the untrusted `.git/config` early (failing on
+    // nonexistent `core.worktree` paths and following `[include]`).
     let output = cmd
-        .current_dir(git)
+        .current_dir(std::env::temp_dir())
         .args([
             "config",
             "--no-includes",
             "--file",
-            config_arg,
+            &config_arg,
             "--list",
             "-z",
         ])

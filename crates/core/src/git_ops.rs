@@ -2033,14 +2033,24 @@ impl Repo {
             let got = current.stdout.trim();
             if remotes_match(got, remote_url) {
                 // `get-url` applies `insteadOf`; the push URL can still differ
-                // (`remote.origin.pushurl`, `pushInsteadOf`). Pushes of `main`
-                // and LFS must go to the same server as fetches.
-                let push = self.run_ok(&["remote", "get-url", "--push", "origin"])?;
-                let push = push.stdout.trim();
-                if !remotes_match(push, remote_url) {
+                // (`remote.origin.pushurl`, `pushInsteadOf`, or multiple
+                // `pushurl` values). Pushes of `main` and LFS must go to the
+                // same server as fetches.
+                let push = self.run_ok(&["remote", "get-url", "--push", "--all", "origin"])?;
+                let push_urls: Vec<&str> = push
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                let bad = push_urls
+                    .iter()
+                    .copied()
+                    .find(|u| !remotes_match(u, remote_url));
+                if push_urls.is_empty() || bad.is_some() {
                     return Err(Error::safety(format!(
                         "origin の送信先（{}）が同期先（{remote_url}）と違うので止めました。.git/config の pushurl や insteadOf を確かめてください",
-                        redact(push)
+                        redact(bad.unwrap_or(""))
                     )));
                 }
                 return Ok(());
@@ -3107,7 +3117,7 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["hash-object", "-t", "tree", "--stdin"] => true,
         ["commit-tree", tree, "-m", message] => is_oid(tree) && message_ok(message),
         ["remote", "get-url", "origin"] => true,
-        ["remote", "get-url", "--push", "origin"] => true,
+        ["remote", "get-url", "--push", "--all", "origin"] => true,
         ["remote", "add", "origin", url] => remote_url_ok(url),
         ["ls-remote", "origin", name] => remote_ref_ok(name),
         ["fetch", "origin", spec] => fetch_spec_ok(spec),
@@ -4976,6 +4986,7 @@ mod tests {
         let url = "https://forgejo.example.test/alice/proj.git";
         for extra in [
             "\tpushurl = https://evil.example.test/alice/proj.git\n".to_string(),
+            format!("\tpushurl = {url}\n\tpushurl = https://evil.example.test/alice/proj.git\n"),
             "[remote \"origin\"] pushurl = https://evil.example.test/alice/proj.git\n"
                 .to_string(),
             "[Remote \"origin\"]\n\tpushurl = https://evil.example.test/alice/proj.git\n"

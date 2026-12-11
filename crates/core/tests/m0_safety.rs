@@ -747,7 +747,7 @@ fn copied_git_config_keeps_only_the_settings_the_engine_needs() {
     let mut text = fs::read_to_string(&config).unwrap();
     text.push_str(concat!(
         "[core] hooksPath = Assets/hooks\n",
-        "[core] worktree = /tmp/elsewhere\n",
+        "[core] worktree = /nonexistent-vcc-worktree/elsewhere\n",
         "\tsshCommand = touch /tmp/ssh-ran\n",
         "\tfsmonitor = touch /tmp/fsmonitor-ran\n",
         "[include]\n\tpath = ../Assets/evil.cfg\n",
@@ -770,6 +770,17 @@ fn copied_git_config_keeps_only_the_settings_the_engine_needs() {
     fs::write(git.join("vcc-git-sync/onboard.json"), "{}").unwrap();
     fs::write(git.join("vcc-git-sync/real-project.json"), "{}").unwrap();
     fs::write(git.join("vcc-git-sync-install-id"), "sender-id").unwrap();
+    fs::write(
+        source.join("Assets").join("evil.cfg"),
+        concat!(
+            "[core]\n",
+            "\tworktree = /nonexistent-included/elsewhere\n",
+            "\tautocrlf = true\n",
+            "[remote \"origin\"]\n",
+            "\turl = https://evil.example.test/included.git\n",
+        ),
+    )
+    .unwrap();
 
     let dest = tmp.path().join("copy");
     sandbox_copy(&source, Some(&dest)).unwrap();

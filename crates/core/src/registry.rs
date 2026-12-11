@@ -346,7 +346,6 @@ pub fn registry_options(config: Option<&Path>, vcc_root: Option<&Path>) -> Regis
     }
 }
 
-/// Read the ALCOM list and merge it with user choices. Does not write.
 /// `started-here.json` next to `config.toml`: the folders where this PC
 /// started sync in place. The record inside a folder
 /// (`.git/vcc-git-sync/real-project.json`) counts only for a folder listed
@@ -397,6 +396,7 @@ pub fn record_started_here(options: &RegistryOptions, project: &Path) -> Result<
     crate::pathsafe::replace_file(&path, text.as_bytes())
 }
 
+/// Read the ALCOM list and merge it with user choices. Does not write.
 pub fn list_registry(options: &RegistryOptions) -> Result<RegistryReport> {
     let loaded = load_config(&options.config_path)?;
     compose(options, &loaded)
