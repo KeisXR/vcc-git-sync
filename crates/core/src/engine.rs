@@ -66,6 +66,12 @@ mod session;
 pub use automerge::{PeerConflict, PeerConflictScan};
 pub use session::SessionLock;
 
+mod names;
+pub use names::{
+    NameCandidate, NameChoice, NameGroup, NameMetaCandidate, NameMetaPlan, NameRename,
+    NameRepairPlan, NameRepairReport, NAME_REPAIR_MOVED_TEXT,
+};
+
 mod restore;
 pub use restore::{
     HistoryEntry, HistoryFile, HistoryReport, RestoreChange, RestorePlan, RestoreReport,

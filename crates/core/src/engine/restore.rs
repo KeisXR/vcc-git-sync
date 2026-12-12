@@ -90,7 +90,8 @@ pub struct HistoryEntry {
     /// The PC that made it, from the automatic commit message. Empty when unknown.
     pub host: String,
     /// `import`, `auto`, `auto-merge` (the two PCs' changes merged by
-    /// themselves, DESIGN §6.4), `restore`, `recover`, `conflict-save`, or `other`.
+    /// themselves, DESIGN §6.4), `restore`, `recover`, `conflict-save`,
+    /// `name-repair` (names put together, DESIGN §22, 2026-12-13), or `other`.
     pub kind: String,
     /// The safe auto-merge made this commit (`kind` is `auto-merge`).
     /// Shown as 自動でまとめた. Added 2026-12-04.
@@ -934,6 +935,8 @@ pub(super) fn describe(subject: &str) -> (String, String, Option<String>) {
         }
         Some("recover") => ("recover".to_string(), host_at(2), None),
         Some("conflict-save") => ("conflict-save".to_string(), host_at(1), None),
+        // `auto: <host> <stamp> names (+N/-M files)` (DESIGN §22, 2026-12-13).
+        Some(_) if words.get(2) == Some(&"names") => ("name-repair".to_string(), host_at(0), None),
         Some(_) if words.get(2) == Some(&"restore") => {
             let from = words
                 .get(3)
@@ -1106,6 +1109,11 @@ mod tests {
             ("import: pc-a (vcc-git-sync)", "import", "pc-a"),
             ("auto: pc-a 20261202T010000Z (+2/-1 files)", "auto", "pc-a"),
             (restore.as_str(), "restore", "pc-b"),
+            (
+                "auto: pc-b 20261213T010000Z names (+0/-4 files)",
+                "name-repair",
+                "pc-b",
+            ),
             (
                 "auto: recover local pc-a 20261202T010000Z parent abc",
                 "recover",
