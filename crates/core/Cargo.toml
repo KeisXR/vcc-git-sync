@@ -7,6 +7,18 @@ version.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+# Default keeps rustls + bundled webpki-roots for OpenSSL-free builds (CLI,
+# standalone desktop app, Linux). Embedders that already use native-tls (e.g.
+# VRCLibMan) can opt in with `default-features = false, features = ["native-tls"]`
+# to drop rustls/ring/webpki-roots from the dependency tree.
+# Enabling neither TLS feature is a compile error. If both are enabled (e.g.
+# via Cargo feature unification or `--all-features`), `native-tls` takes
+# precedence over `rustls`.
+default = ["rustls"]
+rustls = ["ureq/tls"]
+native-tls = ["ureq/native-tls"]
+
 [dependencies]
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,8 +32,9 @@ fd-lock = "4.0.2"
 # Windows and macOS watchers, and moving a watched project folder (T18) depends
 # on how they open it. Upgrade together with a check on real PCs.
 notify = { version = "=6.1.1", default-features = false, features = ["macos_fsevent"] }
-# HTTPS for the Forgejo API (M4). rustls with the bundled web roots; no OpenSSL.
-ureq = { version = "2.12.1", default-features = false, features = ["tls", "json"] }
+# HTTPS for the Forgejo API (M4). TLS backend is selected by Cargo features
+# (`rustls` by default; `native-tls` is opt-in).
+ureq = { version = "2.12.1", default-features = false, features = ["json"] }
 zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
