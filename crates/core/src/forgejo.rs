@@ -206,6 +206,39 @@ impl Drop for Secret {
     }
 }
 
+#[cfg(not(any(feature = "rustls", feature = "native-tls")))]
+compile_error!(
+    "vcc-git-sync requires a TLS backend feature: enable `rustls` (default) or `native-tls`."
+);
+
+/// Build the HTTP client for Forgejo API calls.
+///
+/// TLS backend selection:
+/// - `native-tls` enabled (including when both `rustls` and `native-tls` are
+///   enabled via Cargo feature unification or `--all-features`): explicitly
+///   attaches `ureq::native_tls::TlsConnector::new()` via `.tls_connector(...)`
+///   because `ureq` 2.12 never activates `native-tls` automatically in
+///   `AgentBuilder::new()`.
+/// - `rustls` only (default): uses `ureq`'s built-in `rustls` + `webpki-roots`
+///   connector (no OpenSSL dependency).
+/// - Neither enabled: rejected at compile time.
+fn build_agent() -> Result<ureq::Agent> {
+    let builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .timeout_write(Duration::from_secs(60))
+        .redirects(0);
+
+    #[cfg(feature = "native-tls")]
+    let builder = {
+        let connector = ureq::native_tls::TlsConnector::new()
+            .map_err(|err| Error::message(format!("TLS の初期化に失敗しました: {err}")))?;
+        builder.tls_connector(std::sync::Arc::new(connector))
+    };
+
+    Ok(builder.build())
+}
+
 /// Forgejo over HTTPS (or plain http on the LAN) with a secret from the
 /// credential store.
 pub struct ForgejoClient {
@@ -238,12 +271,7 @@ impl ForgejoClient {
     pub fn new_allowing(server_url: &str, secret: Secret, plain_http: &[String]) -> Result<Self> {
         let base = server_base(server_url)?;
         let transport = token_transport(&base, plain_http)?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(60))
-            .timeout_write(Duration::from_secs(60))
-            .redirects(0)
-            .build();
+        let agent = build_agent()?;
         Ok(Self {
             base,
             transport,
@@ -2750,5 +2778,51 @@ mod tests {
         assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
         let client = ForgejoClient::new("https://forgejo.example", secret).unwrap();
         assert!(!format!("{client:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn https_client_initializes_and_runs_configured_tls_backend() {
+        use std::io::{Read, Write};
+
+        let client = ForgejoClient::new(
+            "https://forgejo.example.test/",
+            Secret::new("alice", "tok-SECRET-123"),
+        )
+        .unwrap();
+        assert_eq!(client.transport(), Transport::Https);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut first = [0u8; 1];
+            let read_ok = stream.read_exact(&mut first).is_ok();
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            (read_ok, first[0])
+        });
+
+        let client = ForgejoClient::new(
+            &format!("https://127.0.0.1:{port}/"),
+            Secret::new("alice", "tok-SECRET-123"),
+        )
+        .unwrap();
+        let err = client.login().unwrap_err();
+        let (read_ok, first_byte) = handle.join().unwrap();
+
+        assert!(read_ok, "expected TLS ClientHello byte from client");
+        assert_eq!(first_byte, 0x16, "expected TLS handshake record (0x16)");
+        assert!(matches!(err, Error::Offline(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(!text.contains("no TLS backend is configured"), "{text}");
+        assert!(!text.contains("tok-SECRET-123"), "{text}");
+        assert!(!text.contains(&base64(b"alice:tok-SECRET-123")), "{text}");
+        #[cfg(feature = "native-tls")]
+        assert!(text.contains("native_tls"), "{text}");
+        #[cfg(not(feature = "native-tls"))]
+        assert!(text.contains("tls connection init failed"), "{text}");
     }
 }

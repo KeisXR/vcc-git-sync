@@ -146,13 +146,16 @@ jobs:
         run: node --test apps/desktop/ui/app.test.cjs
       - name: clippy
         if: matrix.group == 'all' || matrix.group == 'win-check' || matrix.group == 'mac-check'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p vcc-git-sync --no-default-features --features native-tls --all-targets -- -D warnings
       - name: test
         if: matrix.group != 'win-check' && matrix.group != 'mac-check'
         run: |
           case "${{ matrix.group }}" in
             all)
               cargo test --workspace
+              cargo test -p vcc-git-sync --no-default-features --features native-tls --lib forgejo
               ;;
             win-a)
               cargo test -p vcc-git-sync --test m1_engine --test m2_lock
@@ -178,5 +181,6 @@ jobs:
                 --test m4_service \
                 --test m5_restore \
                 --test missing_git_lfs
+              cargo test -p vcc-git-sync --no-default-features --features native-tls --lib forgejo
               ;;
           esac
