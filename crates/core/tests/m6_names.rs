@@ -15,6 +15,10 @@
 //! names" side is played with case on Windows. Nothing here writes outside
 //! the temp directory.
 
+// The repair tests run on Windows and Linux; the pull tests on Windows only.
+// Elsewhere some helpers are left unused.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -459,6 +463,152 @@ fn a_file_seen_under_another_spelling_is_not_added() {
     let files = tracked(&world.a);
     assert!(files.contains(&"Assets/Box.txt".to_string()), "{files:?}");
     assert!(!files.contains(&"Assets/BOX.txt".to_string()), "{files:?}");
+}
+
+/// A spelling that cannot be removed (another program holds it open) stops
+/// the repair in its second unit. The folder goes back to how it was,
+/// the first unit included, and nothing is committed.
+#[cfg(windows)]
+#[test]
+fn a_failure_partway_puts_the_folder_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let first: String = "Assets/A/グラデーション.png".to_string();
+    let second: String = "Assets/B/プリセット.png".to_string();
+    let first_nfd: String = first.nfd().collect();
+    let second_nfd: String = second.nfd().collect();
+    let (first_meta, second_meta) = (format!("{first}.meta"), format!("{second}.meta"));
+    let (first_nfd_meta, second_nfd_meta) =
+        (format!("{first_nfd}.meta"), format!("{second_nfd}.meta"));
+    let world = World::new(&[
+        ("Assets/A.meta", &meta("0000000000000000000000000000000a")),
+        ("Assets/B.meta", &meta("0000000000000000000000000000000b")),
+        (&first_nfd, b"first"),
+        (&first_nfd_meta, &meta(GUID_1)),
+        (&second_nfd, b"second"),
+        (&second_nfd_meta, &meta(GUID_2)),
+    ]);
+    world.a_sends_index_copy(&[
+        (&first_nfd, &first),
+        (&first_nfd_meta, &first_meta),
+        (&second_nfd, &second),
+        (&second_nfd_meta, &second_meta),
+    ]);
+    // Both spellings on disk, as Windows keeps them after taking in the copy.
+    put(&world.a, &first, b"first");
+    put(&world.a, &first_meta, &meta(GUID_1));
+    put(&world.a, &second, b"second");
+    put(&world.a, &second_meta, &meta(GUID_2));
+    let head = git_ok(&world.a, &["rev-parse", "HEAD"]);
+    let before_a = names_in(&world.a.join("Assets/A"));
+    let before_b = names_in(&world.a.join("Assets/B"));
+    assert_eq!(before_a.len(), 4, "{before_a:?}");
+
+    let plan = world.a().name_repair_plan().unwrap();
+    assert_eq!(plan.groups.len(), 2, "{plan:?}");
+    // Readable (so it can be copied aside), but not deletable.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(world.a.join(&second_nfd))
+        .unwrap();
+    let err = world.a().name_repair(&plan.fingerprint, &[]).unwrap_err();
+    assert!(err.to_string().contains("元に戻しました"), "{err}");
+    drop(held);
+    // It stopped at the removal (the copy aside was made), inside the unit.
+    let copied = fs::read_dir(world.a.join(".git/vcc-git-sync/name-repair"))
+        .unwrap()
+        .any(|stamp| stamp.unwrap().path().join(&second_nfd).is_file());
+    assert!(copied, "{err}");
+
+    assert_eq!(git_ok(&world.a, &["rev-parse", "HEAD"]), head);
+    assert_eq!(names_in(&world.a.join("Assets/A")), before_a);
+    assert_eq!(names_in(&world.a.join("Assets/B")), before_b);
+    for (path, bytes) in [
+        (&first, &b"first"[..]),
+        (&first_nfd, b"first"),
+        (&second, b"second"),
+        (&second_nfd, b"second"),
+    ] {
+        assert_eq!(fs::read(world.a.join(path)).unwrap(), bytes, "{path}");
+    }
+    let status = git_ok(&world.a, &["status", "--porcelain"]);
+    assert!(status.is_empty(), "{status}");
+
+    // Once the file is free, a new plan goes through.
+    let plan = world.a().name_repair_plan().unwrap();
+    let report = world.a().name_repair(&plan.fingerprint, &[]).unwrap();
+    assert_eq!(report.outcome, "repaired", "{report:?}");
+    assert_eq!(
+        names_in(&world.a.join("Assets/B")),
+        vec!["プリセット.png", "プリセット.png.meta"]
+    );
+    assert_eq!(guid_in(&world.a.join(&second_meta)), GUID_2);
+}
+
+/// Windows opens `A.png` and `a.png` as one file, but the record holds
+/// different contents under each. The one that leaves the record is copied
+/// aside from the record, and the plan says so.
+#[cfg(windows)]
+#[test]
+fn a_twin_with_other_recorded_contents_is_kept_as_a_copy() {
+    let world = World::new(&[
+        ("Assets/Tex.meta", &meta("0000000000000000000000000000000c")),
+        ("Assets/Tex/A.png", b"upper"),
+        ("Assets/Tex/A.png.meta", &meta(GUID_1)),
+    ]);
+    let output = Command::new("git")
+        .current_dir(&world.a)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(b"lower")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let blob = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    git_ok(
+        &world.a,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},Assets/Tex/a.png"),
+        ],
+    );
+    git_ok(&world.a, &["commit", "-q", "-m", "auto: case copy"]);
+
+    let plan = world.a().name_repair_plan().unwrap();
+    assert_eq!(plan.groups.len(), 1, "{plan:?}");
+    let group = &plan.groups[0];
+    assert_eq!(group.path, "Assets/Tex/A.png");
+    assert!(!group.needs_choice, "{group:?}");
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("Assets/Tex/a.png") && n.contains("中身が違います")),
+        "{plan:?}"
+    );
+
+    let report = world.a().name_repair(&plan.fingerprint, &[]).unwrap();
+    assert_eq!(report.outcome, "repaired", "{report:?}");
+    let backup = PathBuf::from(report.backup.expect("a copy of the recorded contents"));
+    let short: String = blob.chars().take(12).collect();
+    let copy = backup.join(format!("Assets/Tex/a.png.recorded-{short}"));
+    assert_eq!(fs::read(&copy).unwrap(), b"lower");
+    let files = tracked(&world.a);
+    assert!(files.contains(&"Assets/Tex/A.png".to_string()), "{files:?}");
+    assert!(
+        !files.contains(&"Assets/Tex/a.png".to_string()),
+        "{files:?}"
+    );
+    assert_eq!(
+        fs::read(world.a.join("Assets/Tex/A.png")).unwrap(),
+        b"upper"
+    );
 }
 
 /// By hand, on a real project (reads only): `VGS_REAL_PROJECT=<folder>`

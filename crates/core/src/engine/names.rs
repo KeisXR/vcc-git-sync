@@ -74,7 +74,10 @@ pub struct NameGroup {
     /// The file spellings, `path` first when it is one of them. Empty for a
     /// folder's `.meta` alone (then see `meta`).
     pub candidates: Vec<NameCandidate>,
-    /// Every file on disk has the same contents (as Git stores them).
+    /// Every file on disk has the same contents (as Git stores them). A
+    /// recorded spelling this PC cannot show (it opens as another spelling's
+    /// file, or is missing) is not compared here: when its recorded contents
+    /// differ, `notes` says so and the repair copies them aside.
     pub same_content: bool,
     /// The contents differ: [`NameChoice::take`] is required.
     pub needs_choice: bool,
@@ -266,7 +269,12 @@ impl Engine {
                 plan,
             });
         }
-        let ops = self.decide(&plan, &units, choices)?;
+        let head_entries: BTreeMap<String, TreeEntry> = if plan.head.is_some() {
+            self.repo.tree_entries("HEAD")?
+        } else {
+            BTreeMap::new()
+        };
+        let ops = self.decide(&plan, &units, choices, &head_entries)?;
         self.ensure_disk()?;
         let stamp = stamp_for_path();
         let backup_dir = self
@@ -277,45 +285,86 @@ impl Engine {
             .join(&stamp);
         let root = self.repo.path().to_path_buf();
         let mut backed_up = false;
-        let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut index_remove: BTreeSet<String> = BTreeSet::new();
-        let mut index_add: Vec<(String, String)> = Vec::new();
-        for (n, op) in ops.iter().enumerate() {
-            if self.unity("name-repair") {
-                return Err(Error::UnityOpen {
-                    operation: "name-repair".to_string(),
-                });
-            }
-            let meta_bytes = self.meta_bytes_for(op)?;
-            backed_up |= self.apply_unit(&root, &backup_dir, n, op, meta_bytes, &mut emptied)?;
-            for path in op.assets.iter().chain(op.metas.iter()) {
-                if path != &op.canon && path != &format!("{}.meta", op.canon) {
-                    index_remove.insert(path.clone());
+        // Every change to the folder, so that a failure before the commit puts
+        // the folder back as it was (DESIGN §22: never a half-repaired folder).
+        let mut journal: Vec<Undo> = Vec::new();
+        let applied = (|| -> Result<(bool, String)> {
+            let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut index_remove: BTreeSet<String> = BTreeSet::new();
+            let mut index_add: Vec<(String, String)> = Vec::new();
+            for (n, op) in ops.iter().enumerate() {
+                if self.unity("name-repair") {
+                    return Err(Error::UnityOpen {
+                        operation: "name-repair".to_string(),
+                    });
+                }
+                let meta_bytes = self.meta_bytes_for(op)?;
+                backed_up |= self.apply_unit(
+                    &root,
+                    &backup_dir,
+                    n,
+                    op,
+                    meta_bytes,
+                    &head_entries,
+                    &mut emptied,
+                    &mut journal,
+                )?;
+                for path in op.assets.iter().chain(op.metas.iter()) {
+                    if path != &op.canon && path != &format!("{}.meta", op.canon) {
+                        index_remove.insert(path.clone());
+                    }
+                }
+                if root.join(&op.canon).is_file() {
+                    index_add.push((op.canon.clone(), op.mode.clone()));
+                }
+                let meta = format!("{}.meta", op.canon);
+                if root.join(&meta).is_file() {
+                    index_add.push((meta, "100644".to_string()));
                 }
             }
-            if root.join(&op.canon).is_file() {
-                index_add.push((op.canon.clone(), op.mode.clone()));
-            }
-            let meta = format!("{}.meta", op.canon);
-            if root.join(&meta).is_file() {
-                index_add.push((meta, "100644".to_string()));
-            }
-        }
-        remove_empty_dirs(&root, emptied);
+            remove_empty_dirs(&root, emptied);
 
-        // The index: HEAD, plus exactly these edits. Other changes in the
-        // folder stay uncommitted for the usual sync.
-        self.repo.run_ok(&["reset", "-q"])?;
-        let tracked: BTreeSet<String> = self.repo.index_paths()?.into_iter().collect();
-        let remove: Vec<String> = index_remove
-            .into_iter()
-            .filter(|path| tracked.contains(path))
-            .collect();
-        self.repo.remove_index_entries(&remove)?;
-        self.repo.add_worktree_files(&index_add)?;
-        let staged =
-            self.repo
-                .run_ok(&["diff", "--cached", "--name-status", "--no-renames", "-z"])?;
+            // The index: HEAD, plus exactly these edits. Other changes in the
+            // folder stay uncommitted for the usual sync.
+            self.repo.run_ok(&["reset", "-q"])?;
+            let tracked: BTreeSet<String> = self.repo.index_paths()?.into_iter().collect();
+            let remove: Vec<String> = index_remove
+                .into_iter()
+                .filter(|path| tracked.contains(path))
+                .collect();
+            self.repo.remove_index_entries(&remove)?;
+            self.repo.add_worktree_files(&index_add)?;
+            let staged =
+                self.repo
+                    .run_ok(&["diff", "--cached", "--name-status", "--no-renames", "-z"])?;
+            if staged.stdout.trim_matches('\0').trim().is_empty() {
+                return Ok((false, String::new()));
+            }
+            let (changed, deleted) = staged_counts(&staged.stdout);
+            let message = format!(
+                "auto: {} {} names (+{changed}/-{deleted} files)",
+                self.options.host, stamp
+            );
+            self.repo.run_ok(&["commit", "-m", &message])?;
+            Ok((true, message))
+        })();
+        let committed = match applied {
+            Ok((committed, _)) => committed,
+            Err(err) => {
+                let left = undo_all(journal);
+                let _ = self.repo.run_ok(&["reset", "-q"]);
+                if left.is_empty() {
+                    return Err(Error::message(format!(
+                        "まとめる途中で止まったため、フォルダを元に戻しました。何も記録していません: {err}"
+                    )));
+                }
+                return Err(Error::message(format!(
+                    "まとめる途中で止まりました（{err}）。元に戻せなかったものがあります: {}。外したファイルの写しは {} にあります。",
+                    left.join(" / "),
+                    backup_dir.display()
+                )));
+            }
+        };
         let merged = plan.groups.len() as u32;
         let renamed = plan.renames.len() as u32;
         let backup = backed_up.then(|| backup_dir.display().to_string());
@@ -323,37 +372,35 @@ impl Engine {
         if let Some(dir) = &backup {
             messages.push(format!("外したファイルは {dir} に写してあります。"));
         }
-        let commit = if staged.stdout.trim_matches('\0').trim().is_empty() {
+        let commit = if committed {
+            self.repo.try_rev_parse("HEAD")?
+        } else {
             messages.push(
                 "記録の上では変わりませんでした（フォルダの中だけを整えました）。".to_string(),
             );
             None
-        } else {
-            let (changed, deleted) = staged_counts(&staged.stdout);
-            let message = format!(
-                "auto: {} {} names (+{changed}/-{deleted} files)",
-                self.options.host, stamp
-            );
-            self.repo.run_ok(&["commit", "-m", &message])?;
-            self.repo.try_rev_parse("HEAD")?
         };
         if commit.is_some() {
             messages.push(format!(
                 "{merged} 件をまとめ、{renamed} 件の名前をそろえました。次の同期で送ります。"
             ));
         }
-        let left = crate::integrity::inspect_project(&self.repo, self.options.large_file_bytes)?;
-        for finding in left.findings.iter().filter(|finding| {
-            finding.severity == "block"
-                && matches!(
-                    finding.code.as_str(),
-                    "unicode-collision" | "case-collision"
-                )
-        }) {
-            messages.push(format!(
-                "まだ同じ名前に見えるものがあります: {}",
-                finding.path
-            ));
+        // The commit is made; a failure to look again only leaves the line out.
+        if let Ok(left) =
+            crate::integrity::inspect_project(&self.repo, self.options.large_file_bytes)
+        {
+            for finding in left.findings.iter().filter(|finding| {
+                finding.severity == "block"
+                    && matches!(
+                        finding.code.as_str(),
+                        "unicode-collision" | "case-collision"
+                    )
+            }) {
+                messages.push(format!(
+                    "まだ同じ名前に見えるものがあります: {}",
+                    finding.path
+                ));
+            }
         }
         Ok(NameRepairReport {
             outcome: "repaired".to_string(),
@@ -606,6 +653,30 @@ impl Engine {
             } else {
                 None
             };
+            // A spelling that cannot be chosen here (this PC opens it as another
+            // spelling's file, or does not have it) but whose recorded contents
+            // are none of the files on disk: apply keeps a copy from the record.
+            let disk_hashes: BTreeSet<&String> =
+                on_disk.iter().filter_map(|c| hashes.get(&c.path)).collect();
+            for candidate in &candidates {
+                if !candidate.in_head || (candidate.on_disk && candidate.alias_of.is_none()) {
+                    continue;
+                }
+                let differs = head_entries
+                    .get(&candidate.path)
+                    .is_some_and(|e| e.is_regular_file() && !disk_hashes.contains(&e.oid));
+                if differs {
+                    let why = if candidate.on_disk {
+                        "このPCではほかの名前と同じファイルとして開くため選べません"
+                    } else {
+                        "このPCのフォルダには無いため選べません"
+                    };
+                    plan.notes.push(format!(
+                        "{} は{why}が、記録の上では中身が違います。記録にある中身は、まとめる前に .git/vcc-git-sync/name-repair に写します。",
+                        candidate.path
+                    ));
+                }
+            }
             if !unit.assets.is_empty() && on_disk.is_empty() {
                 plan.notes.push(format!(
                     "{} はフォルダにありません。記録の上の重複だけを外します。",
@@ -733,12 +804,8 @@ impl Engine {
         plan: &NameRepairPlan,
         units: &[Unit],
         choices: &[NameChoice],
+        head_entries: &BTreeMap<String, TreeEntry>,
     ) -> Result<Vec<UnitOps>> {
-        let head_entries = if plan.head.is_some() {
-            self.repo.tree_entries("HEAD")?
-        } else {
-            BTreeMap::new()
-        };
         let mut ops = Vec::new();
         for unit in units {
             let group = plan.groups.iter().find(|g| g.id == unit.canon);
@@ -850,7 +917,8 @@ impl Engine {
     }
 
     /// Change the folder for one unit. True when something was copied to
-    /// `backup`.
+    /// `backup`. Every change goes in `journal`.
+    #[allow(clippy::too_many_arguments)]
     fn apply_unit(
         &self,
         root: &Path,
@@ -858,46 +926,103 @@ impl Engine {
         n: usize,
         op: &UnitOps,
         meta_bytes: Option<Vec<u8>>,
+        head_entries: &BTreeMap<String, TreeEntry>,
         emptied: &mut BTreeSet<PathBuf>,
+        journal: &mut Vec<Undo>,
     ) -> Result<bool> {
         let mut copied = false;
         let canon_path = root.join(&op.canon);
         let canon_meta = format!("{}.meta", op.canon);
-        // 1. Copies of what goes away (not of a spelling that is the kept file).
+        // 1. Copies of what goes away (not of a spelling that is the kept
+        //    file). Two spellings that open one file get one copy.
         let take_path = op.take.as_ref().map(|t| root.join(t));
-        for path in &op.assets {
+        let mut copies: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut own: BTreeSet<&String> = BTreeSet::new();
+        for path in op.assets.iter().chain(op.metas.iter()) {
             if Some(path) == op.take.as_ref() {
                 continue;
             }
             let full = root.join(path);
-            if !full.is_file() || take_path.as_ref().is_some_and(|t| same_file(&full, t)) {
+            if !full.is_file()
+                || take_path.as_ref().is_some_and(|t| same_file(&full, t))
+                || copies.iter().any(|(kept, _)| same_file(&full, kept))
+            {
                 continue;
             }
-            copy_to_backup(&full, &backup.join(path))?;
+            let to = backup.join(path);
+            copy_to_backup(&full, &to)?;
+            copies.push((full, to));
+            own.insert(path);
             copied = true;
         }
-        for path in &op.metas {
-            let full = root.join(path);
-            if full.is_file() {
-                copy_to_backup(&full, &backup.join(path))?;
+        // 1b. Contents only the record holds: a spelling that leaves the index
+        //     while this PC shows it as another spelling's file, or not at all,
+        //     and whose recorded blob is not what that name opens now.
+        let mut recorded: Vec<(&String, &TreeEntry)> = Vec::new();
+        for path in op.assets.iter().chain(op.metas.iter()) {
+            if *path == op.canon || *path == canon_meta || own.contains(path) {
+                continue;
+            }
+            let Some(entry) = head_entries.get(path).filter(|e| e.is_regular_file()) else {
+                continue;
+            };
+            let now = if root.join(path).is_file() {
+                self.repo
+                    .hash_worktree_paths(std::slice::from_ref(path), false)?
+                    .into_iter()
+                    .next()
+            } else {
+                None
+            };
+            if now.as_deref() != Some(entry.oid.as_str()) {
+                recorded.push((path, entry));
+            }
+        }
+        if !recorded.is_empty() {
+            let rels: Vec<&str> = recorded.iter().map(|(p, _)| p.as_str()).collect();
+            let blobs = self.repo.head_files_bytes(&rels)?;
+            for ((path, entry), blob) in recorded.iter().zip(blobs) {
+                let Some(blob) = blob else {
+                    return Err(Error::message(format!(
+                        "記録にある {path} を読めないため、まとめていません。"
+                    )));
+                };
+                let short: String = entry.oid.chars().take(12).collect();
+                let to = backup.join(format!("{path}.recorded-{short}"));
+                if fs::symlink_metadata(&to).is_ok() {
+                    continue; // The same recorded contents, under another spelling.
+                }
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent).map_err(|err| Error::io(parent, err))?;
+                }
+                fs::write(&to, &blob).map_err(|err| Error::io(&to, err))?;
                 copied = true;
             }
         }
         // 2. The kept file: out of the way under a temporary name, the other
-        //    spellings removed, then in under the kept name.
+        //    spellings removed, then in under the kept name. Each step goes in
+        //    the journal so that a failure can put the folder back.
         if let Some(take) = &op.take {
             let from = root.join(take);
             if from.is_file() {
                 let tmp = temp_beside(&from, n, "file");
                 fs::rename(&from, &tmp).map_err(|err| Error::io(&from, err))?;
+                journal.push(Undo::Renamed {
+                    from: from.clone(),
+                    to: tmp.clone(),
+                });
                 for path in &op.assets {
-                    remove_if_present(&root.join(path), emptied)?;
+                    remove_copied(&root.join(path), &copies, emptied, journal)?;
                 }
                 put_in_place(&tmp, &canon_path)?;
+                journal.push(Undo::Renamed {
+                    from: tmp,
+                    to: canon_path.clone(),
+                });
             }
         } else {
             for path in op.assets.iter().filter(|p| **p != op.canon) {
-                remove_if_present(&root.join(path), emptied)?;
+                remove_copied(&root.join(path), &copies, emptied, journal)?;
             }
         }
         // 3. The kept .meta.
@@ -906,13 +1031,108 @@ impl Engine {
             let parent = target.parent().unwrap_or(root).to_path_buf();
             fs::create_dir_all(&parent).map_err(|err| Error::io(&parent, err))?;
             let tmp = temp_beside(&target, n, "meta");
+            journal.push(Undo::Created(tmp.clone()));
             fs::write(&tmp, &bytes).map_err(|err| Error::io(&tmp, err))?;
             for path in &op.metas {
-                remove_if_present(&root.join(path), emptied)?;
+                remove_copied(&root.join(path), &copies, emptied, journal)?;
             }
             put_in_place(&tmp, &target)?;
+            journal.push(Undo::Renamed {
+                from: tmp,
+                to: target,
+            });
         }
         Ok(copied)
+    }
+}
+
+/// One change to the folder during a repair, as it can be undone.
+#[derive(Debug)]
+enum Undo {
+    /// `from` was renamed to `to`.
+    Renamed { from: PathBuf, to: PathBuf },
+    /// `path` was removed; `copy` holds its bytes.
+    Removed { path: PathBuf, copy: PathBuf },
+    /// `path` was written new.
+    Created(PathBuf),
+}
+
+/// Put the folder back, newest change first. Returns what could not be put
+/// back (empty when everything was).
+fn undo_all(journal: Vec<Undo>) -> Vec<String> {
+    let mut left = Vec::new();
+    for step in journal.into_iter().rev() {
+        let done = match &step {
+            Undo::Renamed { from, to } => {
+                if fs::symlink_metadata(from).is_ok() || fs::symlink_metadata(to).is_err() {
+                    Ok(())
+                } else {
+                    from.parent()
+                        .map_or(Ok(()), fs::create_dir_all)
+                        .and_then(|()| fs::rename(to, from))
+                }
+            }
+            Undo::Removed { path, copy } => {
+                if fs::symlink_metadata(path).is_ok() {
+                    Ok(())
+                } else {
+                    path.parent()
+                        .map_or(Ok(()), fs::create_dir_all)
+                        .and_then(|()| fs::copy(copy, path).map(|_| ()))
+                }
+            }
+            Undo::Created(path) => match fs::remove_file(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+                _ => Ok(()),
+            },
+        };
+        if let Err(err) = done {
+            let path = match &step {
+                Undo::Renamed { from, .. } => from,
+                Undo::Removed { path, .. } => path,
+                Undo::Created(path) => path,
+            };
+            left.push(format!("{}（{err}）", path.display()));
+        }
+    }
+    left
+}
+
+/// Remove `path` when it is still there, only when a copy of it (or of the
+/// file it opens) was made first.
+fn remove_copied(
+    path: &Path,
+    copies: &[(PathBuf, PathBuf)],
+    emptied: &mut BTreeSet<PathBuf>,
+    journal: &mut Vec<Undo>,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let copy = copies
+                .iter()
+                .find(|(kept, _)| kept == path || same_file(path, kept))
+                .map(|(_, copy)| copy.clone())
+                .ok_or_else(|| {
+                    Error::message(format!(
+                        "写しを残していないので消しません: {}",
+                        path.display()
+                    ))
+                })?;
+            fs::remove_file(path).map_err(|err| Error::io(path, err))?;
+            journal.push(Undo::Removed {
+                path: path.to_path_buf(),
+                copy,
+            });
+            if let Some(parent) = path.parent() {
+                emptied.insert(parent.to_path_buf());
+            }
+            Ok(())
+        }
+        Ok(_) => Err(Error::message(format!(
+            "ファイルではないので消しません: {}",
+            path.display()
+        ))),
+        Err(_) => Ok(()),
     }
 }
 
@@ -1047,23 +1267,6 @@ fn temp_beside(path: &Path, n: usize, what: &str) -> PathBuf {
     let parent = path.parent().unwrap_or(Path::new("."));
     let pid = std::process::id();
     parent.join(format!(".vcc-git-sync-name-repair-{pid}-{n}-{what}.tmp"))
-}
-
-fn remove_if_present(path: &Path, emptied: &mut BTreeSet<PathBuf>) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            fs::remove_file(path).map_err(|err| Error::io(path, err))?;
-            if let Some(parent) = path.parent() {
-                emptied.insert(parent.to_path_buf());
-            }
-            Ok(())
-        }
-        Ok(_) => Err(Error::message(format!(
-            "ファイルではないので消しません: {}",
-            path.display()
-        ))),
-        Err(_) => Ok(()),
-    }
 }
 
 /// Rename `tmp` to `target`, never over an existing file.
