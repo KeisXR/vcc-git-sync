@@ -28,7 +28,9 @@ use crate::timefmt::{now_rfc3339, stamp_for_path};
 
 mod conflicts;
 mod history;
+mod names;
 pub(crate) use history::{LoggedCommit, TreeEntry};
+pub(crate) use names::{fold_name, same_file};
 
 const LOCK_REF: &str = "refs/vcc-git-sync/lock";
 const LOCK_FETCH_SPEC: &str = "+refs/vcc-git-sync/lock:refs/vcc-git-sync-remote/lock";
@@ -878,6 +880,9 @@ impl Repo {
             self.run_ok(&["add", "--", ".gitattributes"])?;
         }
         self.run_ok(&["add", "-A"])?;
+        // macOS: an NFD file shows up as its NFC spelling and would be added
+        // next to its own tracked entry (DESIGN §22, 2026-12-13).
+        self.drop_staged_aliases()?;
         if !preserve.is_empty() {
             // Every path in `preserve` was just read from HEAD above.
             let mut args = vec!["reset", "HEAD", "--"];
@@ -908,7 +913,7 @@ impl Repo {
         Ok(Some(out.stdout.into_bytes()))
     }
 
-    fn head_files_bytes(&self, rels: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+    pub(crate) fn head_files_bytes(&self, rels: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
         let mut stdin = String::new();
         let mut indices = Vec::new();
         for (idx, rel) in rels.iter().enumerate() {
@@ -1241,6 +1246,7 @@ impl Repo {
         }
         self.refuse_incoming_special_entries()?;
         self.run_ok(&["merge", "--ff-only", "origin/main"])?;
+        self.restore_collided_twins(Some(&head))?;
         Ok(FastForwardReport {
             updated: true,
             ahead: 0,
@@ -2494,10 +2500,12 @@ impl Repo {
 
     pub(crate) fn merge_ff_skip_smudge(&self) -> Result<()> {
         self.refuse_incoming_special_entries()?;
+        let before = self.try_rev_parse("HEAD")?;
         self.run_with_env(
             &["merge", "--ff-only", "origin/main"],
             &[("GIT_LFS_SKIP_SMUDGE", "1")],
         )?;
+        self.restore_collided_twins(before.as_deref())?;
         Ok(())
     }
 
@@ -2706,6 +2714,7 @@ impl Repo {
             &["merge", "--ff-only", &oid],
             &[("GIT_LFS_SKIP_SMUDGE", "1")],
         )?;
+        self.restore_collided_twins(Some(&head))?;
         Ok(oid)
     }
 
@@ -2724,7 +2733,9 @@ impl Repo {
         if rev == "origin/main" {
             self.refuse_incoming_special_entries()?;
         }
+        let before = self.try_rev_parse("HEAD")?;
         self.run_ok(&["reset", "--keep", rev])?;
+        self.restore_collided_twins(before.as_deref())?;
         Ok(())
     }
 
@@ -2750,6 +2761,7 @@ impl Repo {
             )));
         }
         self.run_ok(&["merge", "--ff-only", &oid])?;
+        self.restore_collided_twins(Some(&head))?;
         Ok(oid)
     }
 
@@ -3175,7 +3187,7 @@ pub fn validate_git_args(args: &[&str]) -> Result<()> {
         ["worktree", "add", "--detach", dest, git_ref] => dest_ok(dest) && extract_ref_ok(git_ref),
         _ => false,
     };
-    if allowed || history::allowed(args) || conflicts::allowed(args) {
+    if allowed || history::allowed(args) || conflicts::allowed(args) || names::allowed(args) {
         Ok(())
     } else {
         Err(Error::safety(format!(

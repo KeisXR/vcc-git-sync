@@ -228,10 +228,12 @@ impl Repo {
     /// skipped; the contents are written by `git lfs checkout` afterwards.
     /// Git refuses, and changes nothing, when an untracked file is in the way.
     pub(crate) fn fast_forward_to(&self, oid: &str) -> Result<()> {
+        let before = self.try_rev_parse("HEAD")?;
         self.run_with_env(
             &["merge", "--ff-only", oid],
             &[("GIT_LFS_SKIP_SMUDGE", "1")],
         )?;
+        self.restore_collided_twins(before.as_deref())?;
         Ok(())
     }
 

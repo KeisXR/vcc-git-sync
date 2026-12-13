@@ -66,7 +66,9 @@ mod switch;
 pub use switch::{
     spawn_off_retry_loop, spawn_off_retry_loop_until, OffRetry, SwitchOffReport, SwitchOnReport,
 };
+mod names;
 mod restore;
+pub use names::REPAIR_NAMES;
 
 /// Adjusts the engine options the service builds. Tests use it to point
 /// `vrc-get` at nothing and drop the disk margin.
@@ -415,6 +417,14 @@ impl AppService {
     }
 
     pub fn statuses(&self) -> Vec<ProjectStatus> {
+        let mut items = self.raw_statuses();
+        for item in &mut items {
+            item.repair = names::repair_for(item);
+        }
+        items
+    }
+
+    fn raw_statuses(&self) -> Vec<ProjectStatus> {
         if let Ok(slot) = self.hub.lock() {
             if let Some(handle) = slot.as_ref() {
                 return handle.statuses();

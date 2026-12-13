@@ -299,6 +299,11 @@ pub struct ProjectStatus {
     pub lock_oid: Option<String>,
     /// A launch waits for the other PC to let go (`state` is `waiting-launch`).
     pub waiting_launch: bool,
+    /// An operation that can fix what stopped the sync. `names`: names that
+    /// are one file on Windows or macOS (`AppService::name_repair_view`).
+    /// Set by `AppService::statuses`. Added 2026-12-13.
+    #[serde(default)]
+    pub repair: Option<String>,
 }
 
 /// What one tick did. Tests read `ran`; the app reads `notices`.
@@ -425,6 +430,7 @@ impl ProjectSyncer {
             lock_stale: false,
             lock_oid: None,
             waiting_launch: false,
+            repair: None,
         };
         Ok(Self {
             engine,
@@ -1780,6 +1786,7 @@ fn starting_status(path: &Path, process_check: &str) -> ProjectStatus {
         lock_stale: false,
         lock_oid: None,
         waiting_launch: false,
+        repair: None,
     }
 }
 

@@ -510,6 +510,7 @@ fn the_tray_text_follows_the_worst_state_and_claims_sync_only_when_every_project
         lock_stale: false,
         lock_oid: None,
         waiting_launch: false,
+        repair: None,
     };
     assert_eq!(tray_for(&[], 0).label, "停止中");
     assert_eq!(tray_for(&[status("idle", true)], 1).label, "同期済み 1 件");
@@ -559,6 +560,7 @@ fn the_tray_says_what_stopped_and_the_menu_line_follows_the_live_state() {
         lock_stale: false,
         lock_oid: None,
         waiting_launch: false,
+        repair: None,
     };
     // One kind of stop: say which, and what to do. Not "競合など" for a
     // missing folder or a suspected Unity crash.

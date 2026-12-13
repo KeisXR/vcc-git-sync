@@ -180,6 +180,7 @@ jobs:
                 --test m4_onboard \
                 --test m4_service \
                 --test m5_restore \
+                --test m6_names \
                 --test missing_git_lfs
               cargo test -p vcc-git-sync --no-default-features --features native-tls --lib forgejo
               ;;
